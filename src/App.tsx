@@ -1,0 +1,1532 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  BookmarkPlus,
+  Cpu,
+  DownloadCloud,
+  FileDown,
+  Gauge,
+  HardDrive,
+  Loader2,
+  MonitorPlay,
+  Network,
+  Pause,
+  Play,
+  RotateCcw,
+  Shield,
+  SlidersHorizontal,
+  Square,
+  Terminal,
+  Trash2,
+} from "lucide-react";
+import {
+  bootstrapVmImage,
+  captureGuiWindow,
+  checkVmReadiness,
+  closeSandboxTerminal,
+  createSandboxFolder,
+  dumpMemorySnapshot,
+  exportCreatedZip,
+  exportPcap,
+  focusGuiWindow,
+  getComputeMetrics,
+  getSystemCapabilities,
+  inspectHostPaths,
+  inspectProcessMemory,
+  inspectUploadedFiles,
+  listSandboxFiles,
+  openSandboxTerminal,
+  pauseSandbox,
+  pickFilesOrFolder,
+  pickSavePath,
+  previewSandboxFile,
+  pullSandboxFile,
+  pushFilesToSandbox,
+  rerunSandbox,
+  resizeSandboxTerminal,
+  resumeSandbox,
+  runSandboxShell,
+  saveBase64File,
+  saveTextFile,
+  scanProcessMemory,
+  sendSandboxStdin,
+  sendSandboxTerminalInput,
+  setLiveNetworkPolicy,
+  startSandbox,
+  stopAndWipeSandbox,
+  subscribeDragDrop,
+  subscribeSandboxEvents,
+  writeSandboxFile,
+  type StagedUploadFile,
+} from "./api/sandbox";
+import { ConsoleWorkspace, type SandboxTerminalTab } from "./components/ConsoleWorkspace";
+import { DropZone } from "./components/DropZone";
+import { FileExplorer } from "./components/FileExplorer";
+import { MemoryInspector } from "./components/MemoryInspector";
+import { MetricsPane } from "./components/MetricsPane";
+import { NetworkInspector } from "./components/NetworkInspector";
+import { PreviewPane } from "./components/PreviewPane";
+import type {
+  ComputeMetrics,
+  ConsoleLine,
+  EngineMode,
+  FileContentPreview,
+  FsEvent,
+  GuiWindowInfo,
+  HttpTrafficEvent,
+  MemorySnapshot,
+  NetworkPolicy,
+  PacketEvent,
+  PreflightReport,
+  SandboxFileEntry,
+  SandboxPhase,
+  SessionPreset,
+  SessionStatus,
+  SystemCapabilities,
+  VmReadiness,
+} from "./types";
+
+const PRESETS_STORAGE_KEY = "pysand.presets.v1";
+
+function loadSavedPresets(): SessionPreset[] {
+  try {
+    const raw = localStorage.getItem(PRESETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+type TabId = "console" | "preview" | "metrics" | "network" | "memory" | "events";
+
+const TRANSITION_PHASES: ReadonlySet<SandboxPhase> = new Set([
+  "booting_vm",
+  "pushing_files",
+  "starting",
+  "installing_deps",
+  "locking_network",
+]);
+
+function parseEnvVarsText(raw: string): [string, string][] {
+  const pairs: [string, string][] = [];
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq > 0) {
+      pairs.push([trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1)]);
+    }
+  }
+  return pairs;
+}
+
+function parseSystemPackagesText(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  );
+}
+
+function phaseBadgeInfo(status: SessionStatus): { label: string; cls: string; spinning: boolean } {
+  switch (status.phase) {
+    case "booting_vm":
+      return { label: "BOOTING VM", cls: "badge-warn", spinning: true };
+    case "pushing_files":
+      return { label: "PUSHING FILES", cls: "badge-info", spinning: true };
+    case "starting":
+      return { label: "STARTING", cls: "badge-info", spinning: true };
+    case "installing_deps":
+      return { label: "INSTALLING PACKAGES", cls: "badge-warn", spinning: true };
+    case "locking_network":
+      return { label: "LOCKING NETWORK", cls: "badge-info", spinning: true };
+    case "paused":
+      return { label: "PAUSED (FROZEN)", cls: "badge-warn", spinning: false };
+    case "running":
+      return { label: `RUNNING (${status.engine ?? "sandbox"})`, cls: "badge-ok", spinning: false };
+    case "completed":
+      return { label: `COMPLETED (exit ${status.exitCode ?? 0})`, cls: "badge-ok", spinning: false };
+    case "failed":
+      return { label: `FAILED (exit ${status.exitCode ?? 1})`, cls: "badge-danger", spinning: false };
+    default:
+      return { label: "IDLE • ZERO HOST STATE", cls: "", spinning: false };
+  }
+}
+
+export default function App() {
+  const [stagedPaths, setStagedPaths] = useState<string[]>([]);
+  const [stagedUploads, setStagedUploads] = useState<StagedUploadFile[]>([]);
+  const [preflight, setPreflight] = useState<PreflightReport | null>(null);
+  const [entrypoint, setEntrypoint] = useState<string>("main.py");
+  const [engineMode, setEngineMode] = useState<EngineMode>("ephemeral_vm");
+  const [networkPolicy, setNetworkPolicy] = useState<NetworkPolicy>("packages_then_offline");
+  const [ramLimitMb, setRamLimitMb] = useState<number>(512);
+  const [enableGpu, setEnableGpu] = useState<boolean>(false);
+
+  const [showArgsDrawer, setShowArgsDrawer] = useState<boolean>(false);
+  const [allowedDomainsText, setAllowedDomainsText] = useState<string>("");
+  const [pythonVersion, setPythonVersion] = useState<string>("system");
+  const [systemPackagesText, setSystemPackagesText] = useState<string>("");
+  const [cliArgs, setCliArgs] = useState<string>("");
+  const [envVarsText, setEnvVarsText] = useState<string>("");
+  const [maxRuntimeSec, setMaxRuntimeSec] = useState<number>(0);
+  const [enableHttpsDecrypt, setEnableHttpsDecrypt] = useState<boolean>(false);
+  const [presets, setPresets] = useState<SessionPreset[]>(() => loadSavedPresets());
+  const [originalTexts, setOriginalTexts] = useState<Record<string, string>>({});
+  const [consoleCmdMode, setConsoleCmdMode] = useState<"shell" | "stdin">("stdin");
+  const [stdinInput, setStdinInput] = useState<string>("");
+  const [showRiskDetails, setShowRiskDetails] = useState<boolean>(false);
+
+  const [capabilities, setCapabilities] = useState<SystemCapabilities | null>(null);
+  const [metricsHistory, setMetricsHistory] = useState<ComputeMetrics[]>([]);
+  const [vmReadiness, setVmReadiness] = useState<VmReadiness | null>(null);
+  const [bootstrappingVm, setBootstrappingVm] = useState(false);
+  const [wiping, setWiping] = useState(false);
+
+  const [loadingFiles, setLoadingFiles] = useState(false);
+  const [externalHover, setExternalHover] = useState(false);
+
+  const [status, setStatus] = useState<SessionStatus>({
+    running: false,
+    paused: false,
+    phase: "idle",
+    phaseDetail: "Idle — zero host state",
+    exitCode: null,
+    engine: null,
+    networkPolicy: "packages_then_offline",
+    networkCurrentlyActive: false,
+    gpuActive: false,
+    webUiPort: null,
+    webUiPorts: [],
+    vncWsPort: null,
+  });
+
+  const [activeTab, setActiveTab] = useState<TabId>("console");
+  const [files, setFiles] = useState<SandboxFileEntry[]>([]);
+  const [selectedFile, setSelectedFile] = useState<string | null>(null);
+  const [filePreview, setFilePreview] = useState<FileContentPreview | null>(null);
+  const [consoleLines, setConsoleLines] = useState<ConsoleLine[]>([]);
+  const [terminals, setTerminals] = useState<SandboxTerminalTab[]>([]);
+  const [activeTermTab, setActiveTermTab] = useState<string>("main");
+  const [openingTerminal, setOpeningTerminal] = useState<boolean>(false);
+  const [guiWindows, setGuiWindows] = useState<GuiWindowInfo[]>([]);
+  const [capturedWindows, setCapturedWindows] = useState<Record<string, number>>({});
+  const [packets, setPackets] = useState<PacketEvent[]>([]);
+  const [httpEvents, setHttpEvents] = useState<HttpTrafficEvent[]>([]);
+  const [memorySnapshot, setMemorySnapshot] = useState<MemorySnapshot | null>(null);
+  const [fsEvents, setFsEvents] = useState<FsEvent[]>([]);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  const listRefreshTimerRef = useRef<number | null>(null);
+  const runningRef = useRef(status.running);
+  runningRef.current = status.running;
+  const stagedPathsRef = useRef(stagedPaths);
+  stagedPathsRef.current = stagedPaths;
+  const capsRef = useRef(capabilities);
+  capsRef.current = capabilities;
+  const preflightRef = useRef(preflight);
+  preflightRef.current = preflight;
+
+  const scheduleFileTreeRefresh = () => {
+    if (listRefreshTimerRef.current !== null) return;
+    listRefreshTimerRef.current = window.setTimeout(() => {
+      listRefreshTimerRef.current = null;
+      void listSandboxFiles()
+        .then((latest) => {
+          if (latest.length > 0) setFiles(latest);
+        })
+        .catch(() => {});
+    }, 350);
+  };
+
+  useEffect(() => {
+    void getSystemCapabilities()
+      .then((caps) => {
+        setCapabilities(caps);
+        if (caps.gpuSupported) setEnableGpu(true);
+      })
+      .catch(() => {});
+
+    void checkVmReadiness()
+      .then(setVmReadiness)
+      .catch(() => {});
+
+    let cleanupEvents: (() => void) | undefined;
+    let cleanupDrag: (() => void) | undefined;
+
+    void subscribeSandboxEvents({
+      onConsole: (line) => setConsoleLines((prev) => [...prev.slice(-999), line]),
+      onPacket: (pkt) => setPackets((prev) => [...prev.slice(-1999), pkt]),
+      onHttp: (evt) => setHttpEvents((prev) => [...prev.slice(-499), evt]),
+      onGuiWindows: (wins) => setGuiWindows(wins),
+      onTermOutput: (evt) =>
+        setTerminals((prev) =>
+          prev.map((t) =>
+            t.termId === evt.termId
+              ? {
+                  ...t,
+                  output: (t.output + evt.text).slice(-40000),
+                  closed: t.closed || evt.closed,
+                }
+              : t,
+          ),
+        ),
+      onMemory: (mem) => {
+        setMemorySnapshot(mem);
+        const metricPoint: ComputeMetrics = {
+          timestamp: mem.timestamp,
+          engine: mem.engine,
+          gpuAttached: Boolean(mem.gpu?.available),
+          cpuPercent: mem.cpuPercent ?? 0,
+          cpuCores: capsRef.current?.cpuCores ?? 1,
+          ramUsedMb: mem.usedRamMb,
+          ramTotalMb: mem.totalRamMb,
+          processCount: mem.processes.length,
+          gpu: mem.gpu,
+        };
+        setMetricsHistory((prev) => [...prev.slice(-59), metricPoint]);
+      },
+      onFsEvent: (evt) => {
+        setFsEvents((prev) => [...prev.slice(-999), evt]);
+        if (evt.op === "CREATE" || evt.op === "WRITE" || evt.op === "DELETE" || evt.op === "MKDIR") {
+          scheduleFileTreeRefresh();
+        }
+      },
+      onFilesUpdated: (latestFiles) => setFiles(latestFiles),
+      onStatus: (next) => {
+        setStatus((prev) => ({
+          ...next,
+          webUiPort: next.webUiPort ?? prev.webUiPort,
+          webUiPorts: next.webUiPorts.length > 0 ? next.webUiPorts : prev.webUiPorts,
+          vncWsPort: next.vncWsPort ?? prev.vncWsPort,
+        }));
+        if (next.webUiPort || next.webUiPorts.length > 0) {
+          setActiveTab("preview");
+        } else if (
+          next.phase === "running" &&
+          next.vncWsPort &&
+          preflightRef.current?.detectedUiKind === "desktop"
+        ) {
+          setActiveTab("preview");
+        } else if (next.phase === "failed") {
+          setActiveTab("console");
+        }
+      },
+    }).then((fn) => {
+      cleanupEvents = fn;
+    });
+
+    void subscribeDragDrop({
+      onHover: setExternalHover,
+      onDropPaths: (paths) => {
+        void handleDroppedOrSelectedPaths(paths);
+      },
+    }).then((fn) => {
+      cleanupDrag = fn;
+    });
+
+    return () => {
+      cleanupEvents?.();
+      cleanupDrag?.();
+    };
+  }, []);
+
+  const refreshMetricsNow = async () => {
+    try {
+      const m = await getComputeMetrics();
+      setMetricsHistory((prev) => [...prev.slice(-59), m]);
+      const caps = await getSystemCapabilities();
+      setCapabilities(caps);
+    } catch {
+      // Ignore transient poll errors when idle
+    }
+  };
+
+  const handleDroppedOrSelectedPaths = async (paths: string[]) => {
+    setErrorBanner(null);
+    setLoadingFiles(true);
+    try {
+      if (runningRef.current) {
+        const updated = await pushFilesToSandbox({ paths, uploadedFiles: [] });
+        setFiles(updated);
+        return;
+      }
+      const merged = Array.from(new Set([...stagedPathsRef.current, ...paths]));
+      setStagedPaths(merged);
+      const res = await inspectHostPaths(merged);
+      setPreflight(res.report);
+      setFiles(res.files);
+      if (res.report.suggestedSystemPackages.length > 0) {
+        setSystemPackagesText((prev) =>
+          Array.from(new Set([...parseSystemPackagesText(prev), ...res.report.suggestedSystemPackages])).join(" "),
+        );
+      }
+      if (res.report.entryCandidates.length > 0) {
+        setEntrypoint(res.report.entryCandidates[0]);
+      }
+    } catch (err) {
+      setErrorBanner(String(err));
+    } finally {
+      setLoadingFiles(false);
+    }
+  };
+
+  const stageBrowserUploads = async (uploadedFiles: StagedUploadFile[]) => {
+    setErrorBanner(null);
+    setLoadingFiles(true);
+    try {
+      if (status.running) {
+        const updated = await pushFilesToSandbox({ paths: [], uploadedFiles });
+        setFiles(updated);
+        return;
+      }
+      const nextUploads = [...stagedUploads, ...uploadedFiles];
+      setStagedUploads(nextUploads);
+      setOriginalTexts((prev) => {
+        const next = { ...prev };
+        const dec = new TextDecoder("utf-8", { fatal: false });
+        for (const u of uploadedFiles) {
+          if (!(u.relativePath in next)) {
+            next[u.relativePath] = dec.decode(new Uint8Array(u.bytes));
+          }
+        }
+        return next;
+      });
+      const res = await inspectUploadedFiles(nextUploads);
+      setPreflight(res.report);
+      setFiles(res.files);
+      if (res.report.suggestedSystemPackages.length > 0) {
+        setSystemPackagesText((prev) =>
+          Array.from(new Set([...parseSystemPackagesText(prev), ...res.report.suggestedSystemPackages])).join(" "),
+        );
+      }
+      if (res.report.entryCandidates.length > 0) {
+        setEntrypoint(res.report.entryCandidates[0]);
+      }
+    } catch (err) {
+      setErrorBanner(String(err));
+    } finally {
+      setLoadingFiles(false);
+    }
+  };
+
+  const handlePick = async (directory: boolean) => {
+    const picked = await pickFilesOrFolder(directory);
+    if (picked && picked.length > 0) {
+      await handleDroppedOrSelectedPaths(picked);
+    }
+  };
+
+  const handleBootstrapVm = async () => {
+    setErrorBanner(null);
+    setBootstrappingVm(true);
+    setActiveTab("console");
+    try {
+      const readiness = await bootstrapVmImage();
+      setVmReadiness(readiness);
+    } catch (err) {
+      setErrorBanner(String(err));
+    } finally {
+      setBootstrappingVm(false);
+    }
+  };
+
+  const handleStart = async () => {
+    setErrorBanner(null);
+    setConsoleLines([]);
+    setPackets([]);
+    setHttpEvents([]);
+    setGuiWindows([]);
+    setCapturedWindows({});
+    setFsEvents([]);
+    setMetricsHistory([]);
+    setActiveTab("console");
+    setStatus((prev) => ({
+      ...prev,
+      running: true,
+      paused: false,
+      phase: "starting",
+      phaseDetail: "Starting isolated sandbox...",
+      exitCode: null,
+      webUiPort: null,
+      webUiPorts: [],
+      vncWsPort: null,
+    }));
+    try {
+      const next = await startSandbox({
+        paths: stagedPaths,
+        uploadedFiles: stagedUploads,
+        entrypoint,
+        engineMode,
+        networkPolicy,
+        allowedDomains: parseSystemPackagesText(allowedDomainsText),
+        ramLimitMb,
+        enableGpu,
+        pythonVersion,
+        systemPackages: parseSystemPackagesText(systemPackagesText),
+        cliArgs,
+        envVars: parseEnvVarsText(envVarsText),
+        maxRuntimeSec,
+        enableHttpsDecrypt,
+      });
+      setStatus((prev) => ({
+        ...prev,
+        ...next,
+        phase:
+          TRANSITION_PHASES.has(prev.phase) ||
+          prev.phase === "running" ||
+          prev.phase === "paused" ||
+          prev.phase === "completed" ||
+          prev.phase === "failed"
+            ? prev.phase
+            : next.phase,
+        phaseDetail: prev.phaseDetail || next.phaseDetail,
+      }));
+      const sandboxFiles = await listSandboxFiles();
+      if (sandboxFiles.length > 0) setFiles(sandboxFiles);
+    } catch (err) {
+      setErrorBanner(String(err));
+      setStatus((prev) => ({
+        ...prev,
+        running: false,
+        paused: false,
+        phase: "failed",
+        phaseDetail: String(err),
+        exitCode: 1,
+      }));
+    }
+  };
+
+  const handleRerun = async () => {
+    setErrorBanner(null);
+    setActiveTab("console");
+    try {
+      const next = await rerunSandbox({
+        entrypoint,
+        networkPolicy,
+        allowedDomains: parseSystemPackagesText(allowedDomainsText),
+        pythonVersion,
+        systemPackages: parseSystemPackagesText(systemPackagesText),
+        cliArgs,
+        envVars: parseEnvVarsText(envVarsText),
+        maxRuntimeSec,
+        enableHttpsDecrypt,
+      });
+      setStatus((prev) => ({ ...prev, ...next }));
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleTogglePause = async () => {
+    setErrorBanner(null);
+    try {
+      if (status.paused) {
+        await resumeSandbox();
+      } else {
+        await pauseSandbox();
+      }
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleSendConsoleCommand = async () => {
+    const trimmed = stdinInput.trim();
+    if (!trimmed && consoleCmdMode === "shell") return;
+    setErrorBanner(null);
+    try {
+      const effectiveMode = status.running ? consoleCmdMode : "shell";
+      if (effectiveMode === "shell") {
+        await runSandboxShell(trimmed);
+      } else {
+        await sendSandboxStdin(stdinInput);
+      }
+      setStdinInput("");
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const ensureSessionBooted = async () => {
+    if (hasActiveSession || status.running) return;
+    const next = await startSandbox({
+      paths: [],
+      uploadedFiles: [],
+      entrypoint: "__idle_shell__",
+      engineMode,
+      networkPolicy,
+      allowedDomains: parseSystemPackagesText(allowedDomainsText),
+      ramLimitMb,
+      enableGpu,
+      pythonVersion,
+      systemPackages: parseSystemPackagesText(systemPackagesText),
+      cliArgs: "",
+      envVars: parseEnvVarsText(envVarsText),
+      maxRuntimeSec: 0,
+      enableHttpsDecrypt,
+    });
+    setStatus((prev) => ({ ...prev, ...next }));
+  };
+
+  const handleOpenTerminal = async () => {
+    setErrorBanner(null);
+    setOpeningTerminal(true);
+    try {
+      await ensureSessionBooted();
+      const term = await openSandboxTerminal();
+      setTerminals((prev) => [...prev, { ...term, output: "", closed: false }]);
+      setActiveTermTab(term.termId);
+    } catch (err) {
+      setErrorBanner(String(err));
+    } finally {
+      setOpeningTerminal(false);
+    }
+  };
+
+  const handleCreateSandboxFile = async (path: string) => {
+    setErrorBanner(null);
+    await ensureSessionBooted();
+    const starter = path.endsWith(".py")
+      ? "# Created inside PySand RAM\nprint('Hello from PySand!')\n"
+      : "";
+    const updated = await writeSandboxFile(path, starter);
+    setFiles(updated);
+    if (path.endsWith(".py")) {
+      setEntrypoint(path);
+    }
+    const preview = await previewSandboxFile(path);
+    setSelectedFile(path);
+    setFilePreview(preview);
+  };
+
+  const handleCreateSandboxFolder = async (path: string) => {
+    setErrorBanner(null);
+    await ensureSessionBooted();
+    const updated = await createSandboxFolder(path);
+    setFiles(updated);
+  };
+
+  const handleNetworkPolicyChange = async (nextPolicy: NetworkPolicy) => {
+    setNetworkPolicy(nextPolicy);
+    if (nextPolicy === "allowlist") {
+      setShowArgsDrawer(true);
+    }
+    if (hasActiveSession || status.running) {
+      setErrorBanner(null);
+      try {
+        const nextStatus = await setLiveNetworkPolicy(
+          nextPolicy,
+          parseSystemPackagesText(allowedDomainsText),
+        );
+        setStatus((prev) => ({ ...prev, ...nextStatus }));
+      } catch (err) {
+        setErrorBanner(String(err));
+      }
+    }
+  };
+
+  const handleSavePreset = () => {
+    const name = window.prompt("Save current sandbox settings as preset:", "My Sandbox Profile");
+    if (!name?.trim()) return;
+    const preset: SessionPreset = {
+      name: name.trim(),
+      engineMode,
+      networkPolicy,
+      allowedDomainsText,
+      ramLimitMb,
+      enableGpu,
+      pythonVersion,
+      systemPackagesText,
+      cliArgs,
+      envVarsText,
+      maxRuntimeSec,
+      enableHttpsDecrypt,
+    };
+    const next = [...presets.filter((p) => p.name !== preset.name), preset];
+    setPresets(next);
+    localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(next));
+  };
+
+  const handleApplyPreset = (presetName: string) => {
+    const p = presets.find((x) => x.name === presetName);
+    if (!p) return;
+    setEngineMode(p.engineMode);
+    setNetworkPolicy(p.networkPolicy);
+    setAllowedDomainsText(p.allowedDomainsText);
+    setRamLimitMb(p.ramLimitMb);
+    setEnableGpu(p.enableGpu);
+    setPythonVersion(p.pythonVersion);
+    setSystemPackagesText(p.systemPackagesText);
+    setCliArgs(p.cliArgs);
+    setEnvVarsText(p.envVarsText);
+    setMaxRuntimeSec(p.maxRuntimeSec);
+    setEnableHttpsDecrypt(p.enableHttpsDecrypt);
+  };
+
+  const handleExportAuditReport = async () => {
+    const dest = await pickSavePath("pysand-audit-report.md");
+    if (!dest) return;
+    const domains = Array.from(
+      new Set(packets.map((p) => p.url || p.domain).filter((x): x is string => Boolean(x))),
+    );
+    const md = [
+      `# PySand Security & Execution Audit Report`,
+      `- Generated: ${new Date().toISOString()}`,
+      `- Entrypoint: \`${entrypoint}\` (${pythonVersion === "system" ? "system Python" : `Python ${pythonVersion}`})`,
+      `- Engine: \`${status.engine ?? engineMode}\` | Network Policy: \`${status.networkPolicy}\``,
+      ``,
+      `## Pre-Flight Risk Findings (${preflight?.riskFindings.length ?? 0})`,
+      ...(preflight?.riskFindings ?? []).map(
+        (r) => `- **[${r.severity}]** \`${r.file}:${r.line}\` — ${r.category}: ${r.detail}`,
+      ),
+      ``,
+      `## Sandbox Files (${files.length})`,
+      ...files.map((f) => `- \`${f.path}\` (${f.isDir ? "dir" : `${f.size} B`}, ${f.origin})`),
+      ``,
+      `## Network Domains / HTTP URLs (${domains.length} DNS/SNI, ${httpEvents.length} HTTP/S)`,
+      ...domains.map((d) => `- ${d}`),
+      ...httpEvents.map((h) => `- [${h.timestamp}] ${h.method} ${h.url} -> ${h.statusCode ?? "?"}`),
+      ``,
+      `## Filesystem & Syscall Audit (${fsEvents.length})`,
+      ...fsEvents.slice(-200).map((e) => `- [${e.timestamp}] **${e.op}** \`${e.path}\` (${e.detail})`),
+      ``,
+      `## Console Output (${consoleLines.length} lines)`,
+      "```",
+      ...consoleLines.slice(-300).map((l) => `[${l.timestamp}] [${l.stream}] ${l.text}`),
+      "```",
+    ].join("\n");
+    try {
+      await saveTextFile(dest, md);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleSaveScreenshot = async (pngBase64: string) => {
+    const dest = await pickSavePath("pysand-ui-capture.png");
+    if (!dest) return;
+    try {
+      await saveBase64File(dest, pngBase64);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleSendTerminalInput = async (termId: string, data: string) => {
+    setErrorBanner(null);
+    try {
+      await sendSandboxTerminalInput(termId, data);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleCloseTerminal = async (termId: string) => {
+    try {
+      await closeSandboxTerminal(termId);
+    } catch {
+      // Ignore if session already terminated
+    }
+    setTerminals((prev) => prev.filter((t) => t.termId !== termId));
+    if (activeTermTab === termId) {
+      setActiveTermTab("main");
+    }
+  };
+
+  const handleCaptureWindow = async (winId: string) => {
+    setErrorBanner(null);
+    try {
+      const ep = await captureGuiWindow(winId);
+      setCapturedWindows((prev) => ({ ...prev, [ep.winId]: ep.vncWsPort }));
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleFocusWindow = async (winId: string) => {
+    try {
+      await focusGuiWindow(winId);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleStopAndWipe = async () => {
+    setErrorBanner(null);
+    setWiping(true);
+    if (listRefreshTimerRef.current !== null) {
+      clearTimeout(listRefreshTimerRef.current);
+      listRefreshTimerRef.current = null;
+    }
+    try {
+      const next = await stopAndWipeSandbox();
+      setStatus(next);
+      setFiles([]);
+      setSelectedFile(null);
+      setFilePreview(null);
+      setMemorySnapshot(null);
+      setMetricsHistory([]);
+      setStagedPaths([]);
+      setStagedUploads([]);
+      setPreflight(null);
+      setOriginalTexts({});
+      setSystemPackagesText("");
+      setHttpEvents([]);
+      setTerminals([]);
+      setActiveTermTab("main");
+      setGuiWindows([]);
+      setCapturedWindows({});
+    } catch (err) {
+      setErrorBanner(String(err));
+    } finally {
+      setWiping(false);
+    }
+  };
+
+  const handleInspectFile = async (path: string) => {
+    setSelectedFile(path);
+    try {
+      const preview = await previewSandboxFile(path);
+      if (preview.textPreview !== null && !(path in originalTexts)) {
+        const entry = files.find((f) => f.path === path);
+        if (!entry || entry.origin === "pushed") {
+          setOriginalTexts((prev) => ({ ...prev, [path]: preview.textPreview as string }));
+        }
+      }
+      setFilePreview(preview);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleSaveFileEdit = async (path: string, content: string) => {
+    setErrorBanner(null);
+    const updated = await writeSandboxFile(path, content);
+    setFiles(updated);
+    const refreshed = await previewSandboxFile(path);
+    setFilePreview(refreshed);
+  };
+
+  const handlePullFile = async (sandboxPath: string) => {
+    const baseName = sandboxPath.split("/").pop() || "sandbox-file";
+    const dest = await pickSavePath(baseName);
+    if (!dest) return;
+    try {
+      await pullSandboxFile(sandboxPath, dest);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleExportCreatedZip = async () => {
+    const dest = await pickSavePath("pysand-outputs.zip");
+    if (!dest) return;
+    try {
+      await exportCreatedZip(dest);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleExportPcap = async () => {
+    const dest = await pickSavePath("pysand-capture.pcap");
+    if (!dest) return;
+    try {
+      await exportPcap(dest);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const showVmBootstrapBanner =
+    vmReadiness &&
+    !vmReadiness.imageReady &&
+    (engineMode === "ephemeral_vm" || preflight?.recommendedEngine === "ephemeral_vm");
+
+  const badge = phaseBadgeInfo(status);
+  const showPhaseStrip = status.phase !== "idle";
+  const hasActiveSession = status.engine !== null;
+  const highRisks = preflight?.riskFindings.filter((r) => r.severity === "HIGH").length ?? 0;
+
+  return (
+    <div className="pysand-shell">
+      <header className="topbar">
+        <div className="brand">
+          <Shield size={18} color="#38bdf8" />
+          <span>PySand</span>
+          {capabilities && (
+            <span
+              className={`badge ${capabilities.gpuSupported ? "badge-ok" : "badge-info"}`}
+              title={capabilities.gpuReason}
+            >
+              {capabilities.computeLabel}
+            </span>
+          )}
+          <span className={`badge ${badge.cls}`} title={status.phaseDetail}>
+            {badge.spinning && (
+              <Loader2 size={11} style={{ animation: "spin 1s linear infinite" }} />
+            )}
+            {badge.label}
+          </span>
+          {preflight && status.phase === "idle" && (
+            <span className="badge badge-info">UI: {preflight.detectedUiKind}</span>
+          )}
+          {preflight && preflight.riskFindings.length > 0 && (
+            <span
+              className={`badge ${highRisks > 0 ? "badge-danger" : "badge-warn"}`}
+              style={{ cursor: "pointer" }}
+              onClick={() => setShowRiskDetails((v) => !v)}
+              title="Click to inspect pre-flight static risk findings"
+            >
+              <AlertTriangle size={11} /> {preflight.riskFindings.length} risks
+            </span>
+          )}
+        </div>
+
+        <div className="controls">
+          <label style={{ fontSize: 11, color: "#94a3b8" }}>Entry:</label>
+          {preflight && preflight.entryCandidates.length > 1 ? (
+            <select
+              value={entrypoint}
+              onChange={(e) => setEntrypoint(e.target.value)}
+              disabled={status.running}
+            >
+              {preflight.entryCandidates.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <input
+              type="text"
+              value={entrypoint}
+              onChange={(e) => setEntrypoint(e.target.value)}
+              style={{ width: 130 }}
+              title="Entrypoint script"
+            />
+          )}
+
+          <select
+            value={engineMode}
+            onChange={(e) => setEngineMode(e.target.value as EngineMode)}
+            disabled={status.running}
+            title="Sandbox isolation engine"
+          >
+            <option value="ephemeral_vm">Disposable Linux VM (Default)</option>
+            <option value="docker">Docker Container (CPU / GPU)</option>
+          </select>
+
+          <label
+            style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, color: "#cbd5e1" }}
+            title={capabilities?.gpuReason ?? "GPU passthrough via Docker"}
+          >
+            <input
+              type="checkbox"
+              checked={enableGpu}
+              disabled={status.running || !capabilities?.gpuSupported}
+              onChange={(e) => setEnableGpu(e.target.checked)}
+            />
+            GPU
+          </label>
+
+          <select
+            value={networkPolicy}
+            onChange={(e) => void handleNetworkPolicyChange(e.target.value as NetworkPolicy)}
+            title="Network isolation policy (switchable live mid-session)"
+          >
+            <option value="offline">Strict Offline (No Internet)</option>
+            <option value="packages_then_offline">Install Packages Only → Offline</option>
+            <option value="allowlist">Domain Allowlist Only</option>
+            <option value="online">Allow Internet Only (Block Host/LAN)</option>
+            <option value="host_network">Allow Host &amp; LAN Network (Direct)</option>
+          </select>
+
+          <input
+            type="number"
+            min={64}
+            max={8192}
+            step={64}
+            value={ramLimitMb}
+            onChange={(e) => setRamLimitMb(Number(e.target.value))}
+            disabled={status.running}
+            style={{ width: 72 }}
+            title="RAM Limit (MB)"
+          />
+          <span style={{ fontSize: 11, color: "#94a3b8" }}>MB</span>
+
+          <button
+            type="button"
+            onClick={() => setShowArgsDrawer((v) => !v)}
+            title="Configure CLI args, Env Vars, Max Timeout, and HTTPS MITM decryption"
+          >
+            <SlidersHorizontal size={13} /> Args / Limits
+          </button>
+
+          {!status.running ? (
+            <>
+              {hasActiveSession && (
+                <button
+                  type="button"
+                  onClick={handleRerun}
+                  title="Warm Re-Run inside already booted sandbox & cached virtualenv"
+                >
+                  <RotateCcw size={13} /> Warm Re-Run
+                </button>
+              )}
+              <button
+                type="button"
+                className="primary"
+                onClick={handleStart}
+                disabled={loadingFiles || (stagedPaths.length === 0 && stagedUploads.length === 0)}
+              >
+                <Play size={13} /> Run Isolated
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={handleTogglePause}
+                title={status.paused ? "Resume execution (SIGCONT)" : "Freeze process mid-execution (SIGSTOP)"}
+              >
+                {status.paused ? <Play size={13} /> : <Pause size={13} />}
+                {status.paused ? "Resume" : "Pause"}
+              </button>
+              <button type="button" className="danger" onClick={handleStopAndWipe} disabled={wiping}>
+                <Square size={13} /> {wiping ? "Wiping..." : "Stop & Wipe"}
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void handleExportAuditReport()}
+            disabled={consoleLines.length === 0 && files.length === 0 && packets.length === 0}
+            title="Export 1-click Markdown forensic audit report (risks, DNS/HTTP, syscalls, files, console)"
+          >
+            <FileDown size={13} /> Audit Report
+          </button>
+
+          <button
+            type="button"
+            onClick={handleStopAndWipe}
+            disabled={wiping}
+            title="Erase everything: sandbox RAM, VM overlays, and all Docker containers/volumes/stacks/images"
+          >
+            <Trash2 size={13} /> {wiping ? "Wiping..." : "Wipe All"}
+          </button>
+        </div>
+      </header>
+
+      {showArgsDrawer && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 12,
+            padding: "8px 16px",
+            background: "#0b1220",
+            borderBottom: "1px solid #1e293b",
+            flexWrap: "wrap",
+            fontSize: 12,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <label style={{ color: "#94a3b8" }}>Python:</label>
+            <select
+              value={pythonVersion}
+              onChange={(e) => setPythonVersion(e.target.value)}
+              style={{ fontSize: 11, padding: "4px 8px" }}
+              title="Python interpreter version (downloaded cleanly via uv inside sandbox when non-default)"
+            >
+              <option value="system">System Default (3.11)</option>
+              <option value="3.10">Python 3.10</option>
+              <option value="3.12">Python 3.12</option>
+              <option value="3.13">Python 3.13</option>
+            </select>
+          </div>
+          {networkPolicy === "allowlist" && (
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <label style={{ color: "#7dd3fc" }}>Allow Domains:</label>
+              <input
+                type="text"
+                placeholder="pypi.org, api.github.com"
+                value={allowedDomainsText}
+                onChange={(e) => setAllowedDomainsText(e.target.value)}
+                style={{ width: 200 }}
+                title="Only these domains will be reachable via nftables when Domain Allowlist policy is active"
+              />
+            </div>
+          )}
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <label style={{ color: "#94a3b8" }}>OS Packages (apt):</label>
+            <input
+              type="text"
+              placeholder="network-manager ffmpeg nmap"
+              value={systemPackagesText}
+              onChange={(e) => setSystemPackagesText(e.target.value)}
+              style={{ width: 210 }}
+              title="Dynamically installed per session via apt-get whenever a network option is selected"
+            />
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <label style={{ color: "#94a3b8" }}>CLI Args:</label>
+            <input
+              type="text"
+              placeholder="--port 8080 --verbose"
+              value={cliArgs}
+              onChange={(e) => setCliArgs(e.target.value)}
+              style={{ width: 190 }}
+            />
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <label style={{ color: "#94a3b8" }}>Env Vars (KEY=VAL):</label>
+            <textarea
+              rows={1}
+              placeholder="API_KEY=demo&#10;DEBUG=1"
+              value={envVarsText}
+              onChange={(e) => setEnvVarsText(e.target.value)}
+              style={{
+                width: 220,
+                height: 28,
+                background: "#020617",
+                color: "#e2e8f0",
+                border: "1px solid #334155",
+                borderRadius: 6,
+                padding: "4px 8px",
+                fontSize: 11,
+                fontFamily: "ui-monospace, monospace",
+              }}
+            />
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <label style={{ color: "#94a3b8" }}>Max Time (s):</label>
+            <input
+              type="number"
+              min={0}
+              max={86400}
+              value={maxRuntimeSec}
+              onChange={(e) => setMaxRuntimeSec(Math.max(0, Number(e.target.value)))}
+              style={{ width: 76 }}
+              title="Auto-timeout kill switch in seconds (0 = unlimited)"
+            />
+          </div>
+          <label
+            style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "#cbd5e1" }}
+            title="Start a temporary per-session MITM CA & local HTTPS proxy inside the sandbox to inspect encrypted TLS URLs and payloads"
+          >
+            <input
+              type="checkbox"
+              checked={enableHttpsDecrypt}
+              onChange={(e) => setEnableHttpsDecrypt(e.target.checked)}
+            />
+            HTTPS Decrypt (Ephemeral MITM)
+          </label>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <select
+              value=""
+              onChange={(e) => {
+                if (e.target.value) handleApplyPreset(e.target.value);
+              }}
+              style={{ fontSize: 11, padding: "4px 8px" }}
+              title="Load saved run preset"
+            >
+              <option value="">Presets ({presets.length})...</option>
+              {presets.map((p) => (
+                <option key={p.name} value={p.name}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={handleSavePreset}
+              style={{ padding: "4px 8px", fontSize: 11 }}
+              title="Save current settings as a reusable preset"
+            >
+              <BookmarkPlus size={12} /> Save Preset
+            </button>
+          </div>
+        </div>
+      )}
+
+      {showPhaseStrip && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            padding: "6px 16px",
+            fontSize: 12,
+            borderBottom: "1px solid #1e293b",
+            background:
+              status.phase === "failed"
+                ? "#450a0a"
+                : status.phase === "completed"
+                  ? "#064e3b55"
+                  : status.phase === "paused"
+                    ? "#451a0355"
+                    : "#0f172a",
+            color: status.phase === "failed" ? "#fecaca" : "#cbd5e1",
+          }}
+        >
+          <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {badge.spinning && (
+              <Loader2 size={13} color="#38bdf8" style={{ animation: "spin 1s linear infinite" }} />
+            )}
+            <b>Status:</b> {status.phaseDetail}
+          </span>
+          <span style={{ fontSize: 11, color: "#94a3b8" }}>
+            Engine: {status.engine ?? "—"} • Network:{" "}
+            {status.networkPolicy === "host_network"
+              ? "Host & LAN Allowed (Direct)"
+              : status.networkPolicy === "allowlist"
+                ? "Domain Allowlist (Monitored)"
+                : status.networkCurrentlyActive
+                  ? "Internet Only (Monitored)"
+                  : "Isolated / Offline"}
+          </span>
+        </div>
+      )}
+
+      {showVmBootstrapBanner && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            background: "#1e293b",
+            color: "#e2e8f0",
+            padding: "8px 16px",
+            fontSize: 12,
+            borderBottom: "1px solid #334155",
+          }}
+        >
+          <span>
+            <b>Disposable Linux VM (Zero Docker):</b> {vmReadiness.hypervisorDetail}. Base VM image not downloaded
+            yet at <code>{vmReadiness.imagePath}</code>.
+          </span>
+          <button
+            type="button"
+            className="primary"
+            disabled={bootstrappingVm || !vmReadiness.hypervisorAvailable}
+            onClick={handleBootstrapVm}
+          >
+            <DownloadCloud size={13} />{" "}
+            {bootstrappingVm ? "Downloading & Preparing VM..." : "Setup VM Image (No Docker)"}
+          </button>
+        </div>
+      )}
+
+      {errorBanner && (
+        <div
+          style={{
+            background: "#450a0a",
+            color: "#fecaca",
+            padding: "8px 16px",
+            fontSize: 12,
+            borderBottom: "1px solid #7f1d1d",
+          }}
+        >
+          {errorBanner}
+        </div>
+      )}
+
+      <div className="workspace-grid">
+        <aside className="sidebar">
+          <DropZone
+            running={status.running}
+            loadingFiles={loadingFiles}
+            externalHover={externalHover}
+            onBrowserFilesDropped={stageBrowserUploads}
+            onPickFiles={() => handlePick(false)}
+            onPickFolder={() => handlePick(true)}
+          />
+
+          {preflight && (
+            <div style={{ padding: "0 12px 10px", fontSize: 11, color: "#94a3b8" }}>
+              <div>{preflight.reason}</div>
+              {preflight.thirdPartyImports.length > 0 && (
+                <div style={{ marginTop: 4 }}>
+                  Detected libs: <code>{preflight.thirdPartyImports.join(", ")}</code>
+                </div>
+              )}
+              {preflight.suggestedSystemPackages.length > 0 && (
+                <div style={{ marginTop: 4, color: "#7dd3fc" }}>
+                  Auto OS tools (apt): <code>{preflight.suggestedSystemPackages.join(", ")}</code>
+                </div>
+              )}
+              {preflight.riskFindings.length > 0 && (
+                <div
+                  style={{
+                    marginTop: 8,
+                    padding: "6px 8px",
+                    borderRadius: 6,
+                    background: highRisks > 0 ? "#450a0a55" : "#451a0355",
+                    border: `1px solid ${highRisks > 0 ? "#7f1d1d" : "#78350f"}`,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      cursor: "pointer",
+                      color: highRisks > 0 ? "#fca5a5" : "#fcd34d",
+                      fontWeight: 600,
+                    }}
+                    onClick={() => setShowRiskDetails((v) => !v)}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <AlertTriangle size={12} /> Pre-Flight Risk Audit ({preflight.riskFindings.length})
+                    </span>
+                    <span>{showRiskDetails ? "Hide" : "Show"}</span>
+                  </div>
+                  {showRiskDetails && (
+                    <div style={{ marginTop: 6, maxHeight: 140, overflowY: "auto" }}>
+                      {preflight.riskFindings.map((rf, idx) => (
+                        <div key={idx} style={{ marginBottom: 4, fontSize: 10, color: "#e2e8f0" }}>
+                          <span
+                            className={`badge ${
+                              rf.severity === "HIGH"
+                                ? "badge-danger"
+                                : rf.severity === "MEDIUM"
+                                  ? "badge-warn"
+                                  : "badge-info"
+                            }`}
+                            style={{ fontSize: 9, padding: "1px 5px", marginRight: 4 }}
+                          >
+                            {rf.severity}
+                          </span>
+                          <code>
+                            {rf.file}:{rf.line}
+                          </code>{" "}
+                          — {rf.category}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          <FileExplorer
+            files={files}
+            loadingFiles={loadingFiles}
+            selectedPath={selectedFile}
+            preview={filePreview}
+            originalTexts={originalTexts}
+            running={status.running}
+            hasActiveSession={hasActiveSession}
+            onRefresh={() => listSandboxFiles().then(setFiles)}
+            onInspectFile={handleInspectFile}
+            onSaveFileEdit={handleSaveFileEdit}
+            onCreateFile={handleCreateSandboxFile}
+            onCreateFolder={handleCreateSandboxFolder}
+            onPullFile={handlePullFile}
+            onExportCreatedZip={handleExportCreatedZip}
+          />
+        </aside>
+
+        <main className="main-area">
+          <div className="tabs">
+            <button
+              type="button"
+              className={`tab-btn ${activeTab === "console" ? "active" : ""}`}
+              onClick={() => setActiveTab("console")}
+            >
+              <Terminal size={13} /> Console ({consoleLines.length}
+              {terminals.length > 0 ? ` • ${terminals.length} term` : ""})
+            </button>
+            <button
+              type="button"
+              className={`tab-btn ${activeTab === "preview" ? "active" : ""}`}
+              onClick={() => setActiveTab("preview")}
+            >
+              <MonitorPlay size={13} /> App UI Preview{" "}
+              {(status.webUiPorts.length > 0 || status.webUiPort || (status.vncWsPort && status.running)) && (
+                <span className="badge badge-ok">
+                  {guiWindows.length > 1
+                    ? `${guiWindows.length} WINS`
+                    : status.webUiPorts.length > 1
+                      ? `${status.webUiPorts.length} WEB`
+                      : "LIVE"}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`tab-btn ${activeTab === "metrics" ? "active" : ""}`}
+              onClick={() => {
+                setActiveTab("metrics");
+                void refreshMetricsNow();
+              }}
+            >
+              <Gauge size={13} /> CPU &amp; GPU Metrics
+            </button>
+            <button
+              type="button"
+              className={`tab-btn ${activeTab === "network" ? "active" : ""}`}
+              onClick={() => setActiveTab("network")}
+            >
+              <Network size={13} /> Packets &amp; Network ({packets.length})
+            </button>
+            <button
+              type="button"
+              className={`tab-btn ${activeTab === "memory" ? "active" : ""}`}
+              onClick={() => setActiveTab("memory")}
+            >
+              <Cpu size={13} /> RAM &amp; Memory Inspector
+            </button>
+            <button
+              type="button"
+              className={`tab-btn ${activeTab === "events" ? "active" : ""}`}
+              onClick={() => setActiveTab("events")}
+            >
+              <Activity size={13} /> FS &amp; Activity ({fsEvents.length})
+            </button>
+          </div>
+
+          {activeTab === "console" && (
+            <ConsoleWorkspace
+              consoleLines={consoleLines}
+              running={status.running}
+              hasActiveSession={hasActiveSession}
+              consoleCmdMode={consoleCmdMode}
+              setConsoleCmdMode={setConsoleCmdMode}
+              stdinInput={stdinInput}
+              setStdinInput={setStdinInput}
+              onSendConsoleCommand={() => void handleSendConsoleCommand()}
+              terminals={terminals}
+              activeTermTab={activeTermTab}
+              setActiveTermTab={setActiveTermTab}
+              openingTerminal={openingTerminal}
+              onClearConsole={() => setConsoleLines([])}
+              onOpenTerminal={() => void handleOpenTerminal()}
+              onSendTerminalInput={(termId, data) => void handleSendTerminalInput(termId, data)}
+              onResizeTerminal={(termId, rows, cols) => void resizeSandboxTerminal(termId, rows, cols)}
+              onClearTerminal={(termId) =>
+                setTerminals((prev) => prev.map((t) => (t.termId === termId ? { ...t, output: "" } : t)))
+              }
+              onCloseTerminal={(termId) => void handleCloseTerminal(termId)}
+            />
+          )}
+
+          {activeTab === "preview" && (
+            <PreviewPane
+              webUiPorts={
+                status.webUiPorts.length > 0
+                  ? status.webUiPorts
+                  : status.webUiPort
+                    ? [status.webUiPort]
+                    : []
+              }
+              vncWsPort={status.vncWsPort}
+              guiWindows={guiWindows}
+              capturedWindows={capturedWindows}
+              running={status.running}
+              phase={status.phase}
+              phaseDetail={status.phaseDetail}
+              onCaptureWindow={handleCaptureWindow}
+              onCloseCapturedWindow={(wid) =>
+                setCapturedWindows((prev) => {
+                  const next = { ...prev };
+                  delete next[wid];
+                  return next;
+                })
+              }
+              onFocusWindow={handleFocusWindow}
+              onSaveScreenshot={handleSaveScreenshot}
+            />
+          )}
+
+          {activeTab === "metrics" && (
+            <MetricsPane
+              capabilities={capabilities}
+              history={metricsHistory}
+              running={status.running}
+              onRefresh={refreshMetricsNow}
+            />
+          )}
+
+          {activeTab === "network" && (
+            <NetworkInspector
+              packets={packets}
+              httpEvents={httpEvents}
+              networkActive={status.networkCurrentlyActive}
+              onExportPcap={handleExportPcap}
+            />
+          )}
+
+          {activeTab === "memory" && (
+            <MemoryInspector
+              snapshot={memorySnapshot}
+              onRefresh={() => dumpMemorySnapshot().then(setMemorySnapshot)}
+              onInspectRegion={inspectProcessMemory}
+              onScanMemory={scanProcessMemory}
+            />
+          )}
+
+          {activeTab === "events" && (
+            <div className="scroll-area">
+              <div className="panel-header">
+                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <HardDrive size={12} /> Sandbox Filesystem, Process Spawn &amp; Syscall Audit Log
+                </span>
+              </div>
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Operation</th>
+                    <th>Virtual Path / Command</th>
+                    <th>Detail</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {fsEvents.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} style={{ padding: 16, color: "#64748b" }}>
+                        No filesystem, spawn, or syscall events recorded yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    fsEvents.map((e, i) => (
+                      <tr key={i}>
+                        <td>{e.timestamp}</td>
+                        <td>
+                          <span
+                            className={`badge ${
+                              e.op === "EXEC" || e.op === "SPAWN"
+                                ? "badge-warn"
+                                : e.op === "CONNECT" || e.op === "SYSCALL"
+                                  ? "badge-danger"
+                                  : "badge-info"
+                            }`}
+                          >
+                            {e.op}
+                          </span>
+                        </td>
+                        <td>{e.path}</td>
+                        <td style={{ color: "#94a3b8" }}>{e.detail}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}

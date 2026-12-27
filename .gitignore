@@ -1,0 +1,27 @@
+# Dependencies & Frontend build
+node_modules/
+dist/
+.vite/
+
+# Tauri / Rust build & installer outputs
+src-tauri/target/
+*.dmg
+*.app/
+*.AppImage
+*.deb
+*.msi
+*.exe
+
+# Large pre-baked VM image (>100 MB GitHub limit — rebuild via vm-image/build_image_nodocker.sh or attach to Releases)
+src-tauri/resources/vm-image/*.qcow2
+src-tauri/resources/vm-image/*.iso
+src-tauri/resources/qemu/*
+!src-tauri/resources/qemu/.gitkeep
+!src-tauri/resources/vm-image/.gitkeep
+
+# OS & Editor noise
+.DS_Store
+*.log
+*.bak
+__pycache__/
+*.pyc

@@ -1,0 +1,272 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import type {
+  CapturedWindowEndpoint,
+  ComputeMetrics,
+  ConsoleLine,
+  EngineMode,
+  FileContentPreview,
+  FsEvent,
+  GuiWindowInfo,
+  HttpTrafficEvent,
+  MemoryInspectResult,
+  MemoryScanMatch,
+  MemorySnapshot,
+  NetworkPolicy,
+  PacketEvent,
+  PreflightWithFiles,
+  SandboxFileEntry,
+  SessionStatus,
+  SystemCapabilities,
+  TermInfo,
+  TermOutputEvent,
+  VmReadiness,
+} from "../types";
+
+export const isTauri = (): boolean =>
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+export interface StagedUploadFile {
+  relativePath: string;
+  bytes: number[];
+}
+
+export async function pickFilesOrFolder(directory: boolean): Promise<string[] | null> {
+  if (!isTauri()) return null;
+  const selected = await open({
+    multiple: !directory,
+    directory,
+    title: directory ? "Select Python Project Folder" : "Select Python / Requirements Files",
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? selected : [selected];
+}
+
+export async function pickSavePath(defaultName: string): Promise<string | null> {
+  if (!isTauri()) return null;
+  return save({
+    defaultPath: defaultName,
+    title: "Save Sandbox Export",
+  });
+}
+
+export async function inspectHostPaths(paths: string[]): Promise<PreflightWithFiles> {
+  return invoke<PreflightWithFiles>("inspect_host_paths", { paths });
+}
+
+export async function inspectUploadedFiles(files: StagedUploadFile[]): Promise<PreflightWithFiles> {
+  return invoke<PreflightWithFiles>("inspect_uploaded_files", { files });
+}
+
+export async function getSystemCapabilities(): Promise<SystemCapabilities> {
+  return invoke<SystemCapabilities>("get_system_capabilities");
+}
+
+export async function getComputeMetrics(): Promise<ComputeMetrics> {
+  return invoke<ComputeMetrics>("get_compute_metrics");
+}
+
+export async function checkVmReadiness(): Promise<VmReadiness> {
+  return invoke<VmReadiness>("check_vm_readiness");
+}
+
+export async function bootstrapVmImage(): Promise<VmReadiness> {
+  return invoke<VmReadiness>("bootstrap_vm_image");
+}
+
+export async function startSandbox(params: {
+  paths: string[];
+  uploadedFiles: StagedUploadFile[];
+  entrypoint: string;
+  engineMode: EngineMode;
+  networkPolicy: NetworkPolicy;
+  allowedDomains: string[];
+  ramLimitMb: number;
+  enableGpu: boolean;
+  pythonVersion: string;
+  systemPackages: string[];
+  cliArgs: string;
+  envVars: [string, string][];
+  maxRuntimeSec: number;
+  enableHttpsDecrypt: boolean;
+}): Promise<SessionStatus> {
+  return invoke<SessionStatus>("start_sandbox", { request: params });
+}
+
+export async function rerunSandbox(params: {
+  entrypoint: string;
+  networkPolicy: NetworkPolicy;
+  allowedDomains: string[];
+  pythonVersion: string;
+  systemPackages: string[];
+  cliArgs: string;
+  envVars: [string, string][];
+  maxRuntimeSec: number;
+  enableHttpsDecrypt: boolean;
+}): Promise<SessionStatus> {
+  return invoke<SessionStatus>("rerun_sandbox", { request: params });
+}
+
+export async function pauseSandbox(): Promise<void> {
+  return invoke<void>("pause_sandbox");
+}
+
+export async function resumeSandbox(): Promise<void> {
+  return invoke<void>("resume_sandbox");
+}
+
+export async function sendSandboxStdin(input: string): Promise<void> {
+  return invoke<void>("send_sandbox_stdin", { input });
+}
+
+export async function runSandboxShell(command: string): Promise<void> {
+  return invoke<void>("run_sandbox_shell", { command });
+}
+
+export async function openSandboxTerminal(title?: string): Promise<TermInfo> {
+  return invoke<TermInfo>("open_sandbox_terminal", { title });
+}
+
+export async function sendSandboxTerminalInput(termId: string, data: string): Promise<void> {
+  return invoke<void>("send_sandbox_terminal_input", { termId, data });
+}
+
+export async function resizeSandboxTerminal(termId: string, rows: number, cols: number): Promise<void> {
+  return invoke<void>("resize_sandbox_terminal", { termId, rows, cols });
+}
+
+export async function closeSandboxTerminal(termId: string): Promise<void> {
+  return invoke<void>("close_sandbox_terminal", { termId });
+}
+
+export async function createSandboxFolder(path: string): Promise<SandboxFileEntry[]> {
+  return invoke<SandboxFileEntry[]>("create_sandbox_folder", { path });
+}
+
+export async function setLiveNetworkPolicy(
+  networkPolicy: NetworkPolicy,
+  allowedDomains: string[],
+): Promise<SessionStatus> {
+  return invoke<SessionStatus>("set_live_network_policy", { networkPolicy, allowedDomains });
+}
+
+export async function scanProcessMemory(pid: number, query: string): Promise<MemoryScanMatch[]> {
+  return invoke<MemoryScanMatch[]>("scan_process_memory", { pid, query });
+}
+
+export async function saveBase64File(destinationPath: string, contentB64: string): Promise<void> {
+  return invoke<void>("save_base64_file", { destinationPath, contentB64 });
+}
+
+export async function saveTextFile(destinationPath: string, content: string): Promise<void> {
+  return invoke<void>("save_text_file", { destinationPath, content });
+}
+
+export async function captureGuiWindow(winId: string): Promise<CapturedWindowEndpoint> {
+  return invoke<CapturedWindowEndpoint>("capture_gui_window", { winId });
+}
+
+export async function focusGuiWindow(winId: string): Promise<void> {
+  return invoke<void>("focus_gui_window", { winId });
+}
+
+export async function pushFilesToSandbox(params: {
+  paths: string[];
+  uploadedFiles: StagedUploadFile[];
+}): Promise<SandboxFileEntry[]> {
+  return invoke<SandboxFileEntry[]>("push_files_to_sandbox", { request: params });
+}
+
+export async function writeSandboxFile(path: string, content: string): Promise<SandboxFileEntry[]> {
+  return invoke<SandboxFileEntry[]>("write_sandbox_file", { path, content });
+}
+
+export async function listSandboxFiles(): Promise<SandboxFileEntry[]> {
+  return invoke<SandboxFileEntry[]>("list_sandbox_files");
+}
+
+export async function previewSandboxFile(path: string): Promise<FileContentPreview> {
+  return invoke<FileContentPreview>("preview_sandbox_file", { path });
+}
+
+export async function pullSandboxFile(sandboxPath: string, destinationPath: string): Promise<void> {
+  return invoke<void>("pull_sandbox_file", { sandboxPath, destinationPath });
+}
+
+export async function exportCreatedZip(destinationPath: string): Promise<number> {
+  return invoke<number>("export_created_zip", { destinationPath });
+}
+
+export async function inspectProcessMemory(
+  pid: number,
+  addressRange: string,
+  filterQuery: string,
+): Promise<MemoryInspectResult> {
+  return invoke<MemoryInspectResult>("inspect_process_memory", {
+    pid,
+    addressRange,
+    filterQuery,
+  });
+}
+
+export async function dumpMemorySnapshot(): Promise<MemorySnapshot> {
+  return invoke<MemorySnapshot>("get_memory_snapshot");
+}
+
+export async function exportPcap(destinationPath: string): Promise<number> {
+  return invoke<number>("export_pcap", { destinationPath });
+}
+
+export async function stopAndWipeSandbox(): Promise<SessionStatus> {
+  return invoke<SessionStatus>("stop_and_wipe_sandbox");
+}
+
+export async function subscribeDragDrop(handlers: {
+  onHover: (hovering: boolean) => void;
+  onDropPaths: (paths: string[]) => void;
+}): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+    if (event.payload.type === "enter" || event.payload.type === "over") {
+      handlers.onHover(true);
+    } else if (event.payload.type === "leave") {
+      handlers.onHover(false);
+    } else if (event.payload.type === "drop") {
+      handlers.onHover(false);
+      if (event.payload.paths.length > 0) {
+        handlers.onDropPaths(event.payload.paths);
+      }
+    }
+  });
+  return unlisten;
+}
+
+export async function subscribeSandboxEvents(handlers: {
+  onConsole: (line: ConsoleLine) => void;
+  onPacket: (pkt: PacketEvent) => void;
+  onHttp?: (evt: HttpTrafficEvent) => void;
+  onGuiWindows?: (wins: GuiWindowInfo[]) => void;
+  onTermOutput?: (evt: TermOutputEvent) => void;
+  onMemory: (mem: MemorySnapshot) => void;
+  onFsEvent: (evt: FsEvent) => void;
+  onFilesUpdated: (files: SandboxFileEntry[]) => void;
+  onStatus: (status: SessionStatus) => void;
+}): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const unlisteners: UnlistenFn[] = await Promise.all([
+    listen<ConsoleLine>("sandbox://console", (e) => handlers.onConsole(e.payload)),
+    listen<PacketEvent>("sandbox://packet", (e) => handlers.onPacket(e.payload)),
+    listen<HttpTrafficEvent>("sandbox://http", (e) => handlers.onHttp?.(e.payload)),
+    listen<GuiWindowInfo[]>("sandbox://gui_windows", (e) => handlers.onGuiWindows?.(e.payload)),
+    listen<TermOutputEvent>("sandbox://term_output", (e) => handlers.onTermOutput?.(e.payload)),
+    listen<MemorySnapshot>("sandbox://memory", (e) => handlers.onMemory(e.payload)),
+    listen<FsEvent>("sandbox://fs", (e) => handlers.onFsEvent(e.payload)),
+    listen<SandboxFileEntry[]>("sandbox://files", (e) => handlers.onFilesUpdated(e.payload)),
+    listen<SessionStatus>("sandbox://status", (e) => handlers.onStatus(e.payload)),
+  ]);
+  return () => {
+    for (const unlisten of unlisteners) unlisten();
+  };
+}

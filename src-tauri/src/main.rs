@@ -1,0 +1,54 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod capabilities;
+mod commands;
+mod engine;
+mod inspector;
+mod models;
+mod monitor;
+mod vm_driver;
+
+use commands::SandboxState;
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(SandboxState::default())
+        .invoke_handler(tauri::generate_handler![
+            commands::get_system_capabilities,
+            commands::inspect_host_paths,
+            commands::inspect_uploaded_files,
+            commands::check_vm_readiness,
+            commands::bootstrap_vm_image,
+            commands::start_sandbox,
+            commands::rerun_sandbox,
+            commands::pause_sandbox,
+            commands::resume_sandbox,
+            commands::send_sandbox_stdin,
+            commands::run_sandbox_shell,
+            commands::open_sandbox_terminal,
+            commands::send_sandbox_terminal_input,
+            commands::resize_sandbox_terminal,
+            commands::close_sandbox_terminal,
+            commands::capture_gui_window,
+            commands::focus_gui_window,
+            commands::create_sandbox_folder,
+            commands::set_live_network_policy,
+            commands::push_files_to_sandbox,
+            commands::write_sandbox_file,
+            commands::list_sandbox_files,
+            commands::preview_sandbox_file,
+            commands::pull_sandbox_file,
+            commands::export_created_zip,
+            commands::save_base64_file,
+            commands::save_text_file,
+            commands::get_memory_snapshot,
+            commands::get_compute_metrics,
+            commands::inspect_process_memory,
+            commands::scan_process_memory,
+            commands::export_pcap,
+            commands::stop_and_wipe_sandbox,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running PySand");
+}
