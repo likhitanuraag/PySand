@@ -58,6 +58,7 @@ impl SandboxVmDriver for LinuxKvmDriver {
             .arg("-device")
             .arg("virtio-net-pci,netdev=net0");
 
+        cmd.kill_on_drop(true);
         let child = cmd
             .spawn()
             .map_err(|e| format!("Failed to launch Linux KVM VM: {e}"))?;

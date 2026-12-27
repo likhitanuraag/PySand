@@ -157,7 +157,7 @@ pub struct PacketEvent {
     pub domain: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     pub raw_frame: Vec<u8>,
 }
 
@@ -342,4 +342,31 @@ pub struct RerunSandboxRequest {
 pub struct PushFilesRequest {
     pub paths: Vec<String>,
     pub uploaded_files: Vec<StagedUploadFile>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PacketEvent;
+
+    #[test]
+    fn packet_event_deserializes_without_raw_frame() {
+        let payload = serde_json::json!({
+            "id": 42,
+            "timestamp": "12:00:00",
+            "direction": "OUT",
+            "protocol": "TCP",
+            "src": "10.0.2.15:54321",
+            "dst": "10.0.2.2:8765",
+            "bytes": 128,
+            "action": "ALLOWED",
+            "asciiPreview": "GET /scan HTTP/1.1",
+            "hexPreview": "47 45 54 20",
+            "domain": "host.pysand.internal",
+            "url": "http://host.pysand.internal:8765/scan"
+        });
+        let pkt: PacketEvent = serde_json::from_value(payload).expect("PacketEvent should deserialize");
+        assert_eq!(pkt.id, 42);
+        assert_eq!(pkt.domain.as_deref(), Some("host.pysand.internal"));
+        assert!(pkt.raw_frame.is_empty());
+    }
 }

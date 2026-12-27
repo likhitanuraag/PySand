@@ -1,9 +1,40 @@
-use std::{path::PathBuf, process::Command};
+use std::{ffi::OsString, path::{Path, PathBuf}, process::Command};
 
 use crate::{models::SystemCapabilities, vm_driver::bootstrap};
 
+/// Builds a PATH environment variable that includes common Docker/credential-helper
+/// directories even when PySand is launched from a macOS `.app` bundle with minimal PATH.
+pub fn docker_enriched_path(bin: &Path) -> OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = bin.parent() {
+        if !parent.as_os_str().is_empty() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/Applications/Docker.app/Contents/Resources/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".docker/bin"));
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
+}
+
+pub fn docker_std_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env("PATH", docker_enriched_path(bin));
+    cmd
+}
+
 pub fn find_docker_binary() -> Option<PathBuf> {
     for cand in &[
+        "/Applications/Docker.app/Contents/Resources/bin/docker",
         "/usr/local/bin/docker",
         "/opt/homebrew/bin/docker",
         "/usr/bin/docker",
@@ -72,7 +103,7 @@ pub fn detect_capabilities() -> SystemCapabilities {
     let mut docker_gpu_runtime = false;
 
     if let Some(bin) = docker_bin {
-        if let Ok(out) = Command::new(&bin)
+        if let Ok(out) = docker_std_command(&bin)
             .args(["info", "--format", "{{.OSType}} {{json .Runtimes}}"])
             .output()
         {

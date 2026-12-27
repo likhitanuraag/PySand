@@ -37,18 +37,27 @@ const DESKTOP_UI_MODULES: &[&str] = &[
 ];
 
 const CPYTHON_COMMON_STDLIB: &[&str] = &[
-    "abc", "argparse", "array", "ast", "asyncio", "base64", "binascii", "bisect", "builtins",
-    "calendar", "cmath", "collections", "colorsys", "concurrent", "configparser", "contextlib",
-    "copy", "csv", "ctypes", "dataclasses", "datetime", "decimal", "difflib", "email", "enum",
-    "errno", "fcntl", "fnmatch", "fractions", "functools", "gc", "getopt", "getpass", "glob",
-    "gzip", "hashlib", "heapq", "hmac", "html", "http", "importlib", "inspect", "io", "ipaddress",
-    "itertools", "json", "keyword", "logging", "math", "mimetypes", "multiprocessing", "numbers",
-    "operator", "os", "pathlib", "pickle", "platform", "plistlib", "posixpath", "pprint", "queue",
-    "quopri", "random", "re", "secrets", "select", "shlex", "shutil", "signal", "socket",
-    "sqlite3", "ssl", "stat", "statistics", "string", "struct", "subprocess", "sys", "tarfile",
-    "tempfile", "textwrap", "threading", "time", "timeit", "tkinter", "token", "tomllib",
-    "traceback", "types", "typing", "unicodedata", "unittest", "urllib", "uuid", "venv",
-    "warnings", "weakref", "xml", "zipfile", "zlib", "__future__",
+    "abc", "argparse", "array", "ast", "asyncio", "base64", "bdb", "binascii", "bisect",
+    "builtins", "bz2", "calendar", "cmath", "cmd", "code", "codecs", "collections", "colorsys",
+    "compileall", "concurrent", "configparser", "contextlib", "contextvars", "copy", "cProfile",
+    "csv", "ctypes", "curses", "dataclasses", "datetime", "dbm", "decimal", "difflib", "dis",
+    "doctest", "email", "encodings", "ensurepip", "enum", "errno", "faulthandler", "fcntl",
+    "filecmp", "fileinput", "fnmatch", "fractions", "ftplib", "functools", "gc", "getopt",
+    "getpass", "glob", "graphlib", "gzip", "hashlib", "heapq", "hmac", "html", "http", "imaplib",
+    "importlib", "inspect", "io", "ipaddress", "itertools", "json", "keyword", "linecache",
+    "locale", "logging", "lzma", "mailbox", "marshal", "math", "mimetypes", "mmap",
+    "modulefinder", "multiprocessing", "netrc", "numbers", "opcode", "operator", "optparse", "os",
+    "pathlib", "pdb", "pickle", "pkgutil", "platform", "plistlib", "poplib", "posixpath",
+    "pprint", "profile", "pstats", "pty", "py_compile", "pyclbr", "pydoc", "queue", "quopri",
+    "random", "re", "readline", "reprlib", "resource", "rlcompleter", "runpy", "sched",
+    "secrets", "select", "selectors", "shelve", "shlex", "shutil", "signal", "site", "smtplib",
+    "socket", "socketserver", "sqlite3", "ssl", "stat", "statistics", "string", "stringprep",
+    "struct", "subprocess", "symtable", "sys", "sysconfig", "syslog", "tabnanny", "tarfile",
+    "telnetlib", "tempfile", "termios", "test", "textwrap", "threading", "time", "timeit",
+    "tkinter", "token", "tomllib", "trace", "traceback", "tracemalloc", "tty", "turtle",
+    "turtledemo", "types", "typing", "unicodedata", "unittest", "urllib", "uu", "uuid", "venv",
+    "warnings", "wave", "weakref", "webbrowser", "winreg", "winsound", "wsgiref", "xml",
+    "xmlrpc", "zipapp", "zipfile", "zipimport", "zlib", "zoneinfo", "__future__",
 ];
 
 fn extract_python_imports(source: &str) -> Vec<String> {
@@ -222,6 +231,27 @@ fn scan_risks(files: &[(String, Vec<u8>)]) -> Vec<RiskFinding> {
     findings
 }
 
+fn contains_token(line: &str, token: &str) -> bool {
+    let bytes = line.as_bytes();
+    let needle = token.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut start = 0;
+    while let Some(pos) = line[start..].find(token) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !is_ident(bytes[abs - 1]);
+        let right = abs + needle.len();
+        let right_ok = right == bytes.len() || !is_ident(bytes[right]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
 fn detect_system_packages(files: &[(String, Vec<u8>)]) -> Vec<String> {
     const CLI_TO_APT: &[(&str, &str)] = &[
         ("nmcli", "network-manager"),
@@ -247,14 +277,13 @@ fn detect_system_packages(files: &[(String, Vec<u8>)]) -> Vec<String> {
         let Ok(src) = std::str::from_utf8(bytes) else {
             continue;
         };
-        for (idx, line) in src.lines().enumerate() {
+        for line in src.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with('#') {
                 continue;
             }
-            let _ = idx;
             for &(cli, apt_pkg) in CLI_TO_APT {
-                if trimmed.contains(cli) {
+                if contains_token(trimmed, cli) {
                     pkgs.insert(apt_pkg.to_string());
                 }
             }
@@ -410,10 +439,12 @@ mod tests {
     fn detect_system_packages_maps_cli_tools_to_apt() {
         let files = vec![(
             "tool.py".into(),
-            b"import subprocess\nsubprocess.run(['nmcli', 'dev'])\nsubprocess.run(['ffmpeg', '-version'])\n".to_vec(),
+            b"import subprocess, socketserver, selectors, zoneinfo\nx = '123'.isdigit()\nsubprocess.run(['nmcli', 'dev'])\nsubprocess.run(['ffmpeg', '-version'])\n".to_vec(),
         )];
         let report = analyze_project(&files);
         assert!(report.suggested_system_packages.contains(&"network-manager".to_string()));
         assert!(report.suggested_system_packages.contains(&"ffmpeg".to_string()));
+        assert!(!report.suggested_system_packages.contains(&"git".to_string()));
+        assert!(report.third_party_imports.is_empty());
     }
 }

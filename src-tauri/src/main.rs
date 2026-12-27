@@ -9,6 +9,7 @@ mod monitor;
 mod vm_driver;
 
 use commands::SandboxState;
+use tauri::Manager;
 
 fn main() {
     tauri::Builder::default()
@@ -49,6 +50,23 @@ fn main() {
             commands::export_pcap,
             commands::stop_and_wipe_sandbox,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running PySand");
+        .build(tauri::generate_context!())
+        .expect("error while building PySand")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<SandboxState>();
+                state.wipe_notify.notify_waiters();
+                if let Ok(mut guard) = tauri::async_runtime::block_on(async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        state.session.write(),
+                    )
+                    .await
+                }) {
+                    if let Some(mut session) = guard.take() {
+                        let _ = tauri::async_runtime::block_on(session.wipe_and_stop());
+                    }
+                }
+            }
+        });
 }

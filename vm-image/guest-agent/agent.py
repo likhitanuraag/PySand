@@ -147,9 +147,18 @@ def safe_sandbox_path(rel_path: str) -> Path:
     return target
 
 
+def run_nft(args: list[str], input_text: str | None = None) -> None:
+    if shutil.which("nft") is None:
+        return
+    try:
+        subprocess.run(["nft", *args], input=input_text, text=input_text is not None, check=False)
+    except OSError:
+        pass
+
+
 def apply_network_policy(policy: str, allowed_domains: list[str] | None = None) -> None:
     if policy == "host_network":
-        subprocess.run(["nft", "flush", "ruleset"], check=False)
+        run_nft(["flush", "ruleset"])
         hosts_path = Path("/etc/hosts")
         try:
             txt = hosts_path.read_text(encoding="utf-8", errors="ignore")
@@ -157,6 +166,11 @@ def apply_network_policy(policy: str, allowed_domains: list[str] | None = None) 
                 hosts_path.write_text(txt.rstrip() + "\n10.0.2.2 host.pysand.internal host.docker.internal\n", encoding="utf-8")
         except OSError:
             pass
+        return
+
+    if shutil.which("nft") is None:
+        if policy != "offline":
+            emit_console("system", f"nftables absent in container; skipping in-guest firewall rules for policy '{policy}'.")
         return
 
     if policy == "online":
@@ -174,7 +188,7 @@ def apply_network_policy(policy: str, allowed_domains: list[str] | None = None) 
             }}
         }}
         """
-        subprocess.run(["nft", "-f", "-"], input=ruleset, text=True, check=False)
+        run_nft(["-f", "-"], ruleset)
         return
 
     if policy == "allowlist":
@@ -212,7 +226,7 @@ def apply_network_policy(policy: str, allowed_domains: list[str] | None = None) 
             }}
         }}
         """
-        subprocess.run(["nft", "-f", "-"], input=ruleset, text=True, check=False)
+        run_nft(["-f", "-"], ruleset)
         return
 
     # "offline" or post-install "packages_then_offline"
@@ -228,7 +242,7 @@ def apply_network_policy(policy: str, allowed_domains: list[str] | None = None) 
         }}
     }}
     """
-    subprocess.run(["nft", "-f", "-"], input=ruleset, text=True, check=False)
+    run_nft(["-f", "-"], ruleset)
 
 
 def wait_tcp_ready(port: int, timeout_sec: float = 5.0) -> bool:
@@ -466,11 +480,14 @@ def packet_sniffer_loop() -> None:
         return
 
     while True:
-        frame, _ = sock.recvfrom(65535)
-        parsed = parse_ipv4_packet(frame)
-        if parsed is not None:
-            raw_b64 = base64.b64encode(frame).decode("ascii")
-            emit_event("packet", parsed, raw_b64=raw_b64)
+        try:
+            frame, _ = sock.recvfrom(65535)
+            parsed = parse_ipv4_packet(frame)
+            if parsed is not None:
+                raw_b64 = base64.b64encode(frame).decode("ascii")
+                emit_event("packet", parsed, raw_b64=raw_b64)
+        except Exception:
+            continue
 
 
 # ---------------------------------------------------------------------------
@@ -855,7 +872,7 @@ def collect_memory_snapshot() -> dict:
 
     return {
         "timestamp": now_hms(),
-        "engine": "ephemeral_vm",
+        "engine": os.environ.get("PYSAND_ENGINE", "ephemeral_vm"),
         "totalRamMb": total_mb,
         "usedRamMb": used_mb,
         "sandboxRssKb": sandbox_rss_kb,
@@ -968,45 +985,48 @@ def scan_pid_memory(pid: int, query: str) -> list[dict]:
 def telemetry_poller_loop() -> None:
     while True:
         time.sleep(1.5)
-        emit_event("memory", collect_memory_snapshot())
+        try:
+            emit_event("memory", collect_memory_snapshot())
 
-        current: dict[str, tuple[int, float]] = {}
-        if SANDBOX_ROOT.exists():
-            for p in SANDBOX_ROOT.rglob("*"):
-                if p.is_file() and ".venv" not in p.parts:
-                    rel = str(p.relative_to(SANDBOX_ROOT))
-                    try:
-                        st = p.stat()
-                    except OSError:
-                        continue
-                    current[rel] = (st.st_size, st.st_mtime)
-                    if rel not in KNOWN_FILES:
-                        emit_event(
-                            "fs",
-                            {
-                                "timestamp": now_hms(),
-                                "op": "CREATE",
-                                "path": f"/run/sandbox/{rel}",
-                                "detail": f"{st.st_size} bytes",
-                            },
-                        )
-                    elif KNOWN_FILES[rel] != current[rel]:
-                        emit_event(
-                            "fs",
-                            {
-                                "timestamp": now_hms(),
-                                "op": "WRITE",
-                                "path": f"/run/sandbox/{rel}",
-                                "detail": f"{st.st_size} bytes",
-                            },
-                        )
-        for old in set(KNOWN_FILES) - set(current):
-            emit_event(
-                "fs",
-                {"timestamp": now_hms(), "op": "DELETE", "path": f"/run/sandbox/{old}", "detail": "removed"},
-            )
-        KNOWN_FILES.clear()
-        KNOWN_FILES.update(current)
+            current: dict[str, tuple[int, float]] = {}
+            if SANDBOX_ROOT.exists():
+                for p in SANDBOX_ROOT.rglob("*"):
+                    if p.is_file() and ".venv" not in p.parts:
+                        rel = str(p.relative_to(SANDBOX_ROOT))
+                        try:
+                            st = p.stat()
+                        except OSError:
+                            continue
+                        current[rel] = (st.st_size, st.st_mtime)
+                        if rel not in KNOWN_FILES:
+                            emit_event(
+                                "fs",
+                                {
+                                    "timestamp": now_hms(),
+                                    "op": "CREATE",
+                                    "path": f"/run/sandbox/{rel}",
+                                    "detail": f"{st.st_size} bytes",
+                                },
+                            )
+                        elif KNOWN_FILES[rel] != current[rel]:
+                            emit_event(
+                                "fs",
+                                {
+                                    "timestamp": now_hms(),
+                                    "op": "WRITE",
+                                    "path": f"/run/sandbox/{rel}",
+                                    "detail": f"{st.st_size} bytes",
+                                },
+                            )
+            for old in set(KNOWN_FILES) - set(current):
+                emit_event(
+                    "fs",
+                    {"timestamp": now_hms(), "op": "DELETE", "path": f"/run/sandbox/{old}", "detail": "removed"},
+                )
+            KNOWN_FILES.clear()
+            KNOWN_FILES.update(current)
+        except Exception:
+            pass
 
         if DISPLAY_STARTED:
             wins = enumerate_x11_windows()
@@ -1491,7 +1511,7 @@ def install_system_packages_if_needed(sys_packages: list[str], policy: str) -> b
     emit_status("installing_deps", f"Installing OS packages ({', '.join(clean_pkgs)}) via apt...")
     emit_console("system", f"Installing dynamic OS packages for this session: {' '.join(clean_pkgs)}...")
     # Ensure transient network access during package install (especially on Warm Re-Run after offline lockdown)
-    subprocess.run(["nft", "flush", "ruleset"], check=False)
+    run_nft(["flush", "ruleset"])
     optimize_apt_sources()
 
     env = os.environ.copy()
@@ -1551,7 +1571,7 @@ def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> 
             elif policy == "allowlist":
                 apply_network_policy("allowlist", allowed_domains)
             else:
-                subprocess.run(["nft", "flush", "ruleset"], check=False)
+                run_nft(["flush", "ruleset"])
             if sys_packages and not install_system_packages_if_needed(sys_packages, policy):
                 return
             emit_status("completed", "Interactive VM ready — open Terminal tabs or create/run scripts", exit_code=0)
@@ -1564,8 +1584,24 @@ def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> 
             emit_status("failed", f"Entrypoint missing: {entrypoint}", exit_code=1)
             return
 
+        if shutil.which("Xvfb") is None and policy != "offline":
+            ui_scan_blob = ""
+            for pyf in SANDBOX_ROOT.rglob("*.py"):
+                if ".venv" in pyf.parts:
+                    continue
+                try:
+                    ui_scan_blob += "\n" + pyf.read_text(encoding="utf-8", errors="ignore")[:32768]
+                except OSError:
+                    pass
+            if any(tok in ui_scan_blob for tok in ("tkinter", "customtkinter", "PyQt", "PySide", "wx", "pygame")):
+                for dep in ("libtk8.6", "xvfb", "openbox", "x11vnc", "websockify"):
+                    if dep not in sys_packages:
+                        sys_packages.append(dep)
+
         if sys_packages and not install_system_packages_if_needed(sys_packages, policy):
             return
+        if not DISPLAY_STARTED and shutil.which("Xvfb") is not None:
+            start_virtual_display()
 
         req_file = find_requirements_file(entry_path)
         venv_dir = SANDBOX_ROOT / ".venv"
@@ -1608,15 +1644,22 @@ def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> 
             elif policy == "offline":
                 emit_console("stderr", f"Environment setup needed (python={custom_py or 'system'}, pkgs={len(packages_to_install)}), but policy is Strict Offline — skipping.")
             else:
-                subprocess.run(["nft", "flush", "ruleset"], check=False)
+                run_nft(["flush", "ruleset"])
                 label = str(req_file.relative_to(SANDBOX_ROOT)) if req_file else "auto-detected / custom Python"
                 py_label = f"Python {custom_py}" if custom_py else "default Python"
-                emit_status("installing_deps", f"Preparing {py_label} & packages ({len(packages_to_install)}) via uv...")
-                emit_console("system", f"Creating virtualenv ({py_label}) from {label} via uv...")
-                venv_cmd = ["uv", "venv", "--clear"]
-                if custom_py:
-                    venv_cmd.extend(["--python", custom_py])
-                venv_cmd.append(str(venv_dir))
+                use_uv = shutil.which("uv") is not None
+                emit_status("installing_deps", f"Preparing {py_label} & packages ({len(packages_to_install)})...")
+                emit_console(
+                    "system",
+                    f"Creating virtualenv ({py_label}) from {label} via {'uv' if use_uv else 'python3 -m venv'}...",
+                )
+                if use_uv:
+                    venv_cmd = ["uv", "venv", "--clear"]
+                    if custom_py:
+                        venv_cmd.extend(["--python", custom_py])
+                    venv_cmd.append(str(venv_dir))
+                else:
+                    venv_cmd = ["python3", "-m", "venv", "--clear", str(venv_dir)]
                 uv_venv = subprocess.Popen(venv_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 t_vo = threading.Thread(target=stream_pipe, args=(uv_venv.stdout, "stdout"), daemon=True)
                 t_ve = threading.Thread(target=stream_pipe, args=(uv_venv.stderr, "stderr"), daemon=True)
@@ -1632,8 +1675,13 @@ def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> 
                 if packages_to_install:
                     sanitized_req = SANDBOX_ROOT / ".pysand-requirements.txt"
                     sanitized_req.write_text("\n".join(packages_to_install) + "\n", encoding="utf-8")
+                    pip_cmd = (
+                        ["uv", "pip", "install", "--python", str(venv_python), "-r", str(sanitized_req)]
+                        if use_uv
+                        else [str(venv_python), "-m", "pip", "install", "-r", str(sanitized_req)]
+                    )
                     uv_pip = subprocess.Popen(
-                        ["uv", "pip", "install", "--python", str(venv_python), "-r", str(sanitized_req)],
+                        pip_cmd,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,

@@ -1,4 +1,4 @@
-use std::{process::Stdio, sync::Arc};
+use std::{path::Path, process::Stdio, sync::Arc};
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -16,7 +16,7 @@ use super::{
     SandboxSession, StartRunOptions, agent_rpc_call, spawn_telemetry_listener,
 };
 use crate::{
-    capabilities::{detect_capabilities, find_docker_binary},
+    capabilities::{detect_capabilities, docker_enriched_path, find_docker_binary},
     models::{
         ConsoleLine, MemoryInspectResult, MemorySnapshot, NetworkPolicy, PacketEvent,
         ResolvedEngine, SandboxFileEntry,
@@ -25,6 +25,12 @@ use crate::{
 };
 
 const GUEST_AGENT_PY: &str = include_str!("../../../vm-image/guest-agent/agent.py");
+
+fn docker_cmd(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env("PATH", docker_enriched_path(bin));
+    cmd
+}
 
 /// Runs the sandbox inside an ephemeral Docker container with RAM-only `/run/sandbox`
 /// (`--tmpfs`), optional `--gpus all` (on Linux/Windows NVIDIA/ROCm hosts), and full
@@ -65,7 +71,7 @@ pub async fn wipe_all_docker_artifacts() -> Result<String, String> {
 
     let ping = tokio::time::timeout(
         std::time::Duration::from_millis(1500),
-        Command::new(&docker).args(["info", "--format", "{{.ServerVersion}}"]).output(),
+        docker_cmd(&docker).args(["info", "--format", "{{.ServerVersion}}"]).output(),
     )
     .await;
     match ping {
@@ -79,7 +85,7 @@ pub async fn wipe_all_docker_artifacts() -> Result<String, String> {
     let mut removed_images = 0usize;
 
     // 1. Force-remove all containers labeled pysand.managed=1 (plus anonymous volumes with -v)
-    if let Ok(out) = Command::new(&docker)
+    if let Ok(out) = docker_cmd(&docker)
         .args(["ps", "-aq", "--filter", "label=pysand.managed=1"])
         .output()
         .await
@@ -92,7 +98,7 @@ pub async fn wipe_all_docker_artifacts() -> Result<String, String> {
             .collect();
         if !ids.is_empty() {
             removed_containers = ids.len();
-            let mut cmd = Command::new(&docker);
+            let mut cmd = docker_cmd(&docker);
             cmd.args(["rm", "-f", "-v"]);
             cmd.args(&ids);
             let _ = cmd.output().await;
@@ -100,7 +106,7 @@ pub async fn wipe_all_docker_artifacts() -> Result<String, String> {
     }
 
     // 2. Remove all volumes labeled pysand.managed=1
-    if let Ok(out) = Command::new(&docker)
+    if let Ok(out) = docker_cmd(&docker)
         .args(["volume", "ls", "-q", "--filter", "label=pysand.managed=1"])
         .output()
         .await
@@ -113,7 +119,7 @@ pub async fn wipe_all_docker_artifacts() -> Result<String, String> {
             .collect();
         if !vols.is_empty() {
             removed_volumes = vols.len();
-            let mut cmd = Command::new(&docker);
+            let mut cmd = docker_cmd(&docker);
             cmd.args(["volume", "rm", "-f"]);
             cmd.args(&vols);
             let _ = cmd.output().await;
@@ -121,7 +127,7 @@ pub async fn wipe_all_docker_artifacts() -> Result<String, String> {
     }
 
     // 3. Remove all networks / Compose stacks labeled pysand.managed=1
-    if let Ok(out) = Command::new(&docker)
+    if let Ok(out) = docker_cmd(&docker)
         .args(["network", "ls", "-q", "--filter", "label=pysand.managed=1"])
         .output()
         .await
@@ -134,7 +140,7 @@ pub async fn wipe_all_docker_artifacts() -> Result<String, String> {
             .collect();
         if !nets.is_empty() {
             removed_networks = nets.len();
-            let mut cmd = Command::new(&docker);
+            let mut cmd = docker_cmd(&docker);
             cmd.args(["network", "rm"]);
             cmd.args(&nets);
             let _ = cmd.output().await;
@@ -142,7 +148,7 @@ pub async fn wipe_all_docker_artifacts() -> Result<String, String> {
     }
 
     // 4. Remove any ephemeral sandbox images labeled pysand.managed=1
-    if let Ok(out) = Command::new(&docker)
+    if let Ok(out) = docker_cmd(&docker)
         .args(["images", "-q", "--filter", "label=pysand.managed=1"])
         .output()
         .await
@@ -155,7 +161,7 @@ pub async fn wipe_all_docker_artifacts() -> Result<String, String> {
             .collect();
         if !imgs.is_empty() {
             removed_images = imgs.len();
-            let mut cmd = Command::new(&docker);
+            let mut cmd = docker_cmd(&docker);
             cmd.args(["rmi", "-f"]);
             cmd.args(&imgs);
             let _ = cmd.output().await;
@@ -277,6 +283,8 @@ impl SandboxSession for DockerSandboxSession {
             container_name.clone(),
             "--label".to_string(),
             "pysand.managed=1".to_string(),
+            "-e".to_string(),
+            "PYSAND_ENGINE=docker".to_string(),
             "--memory".to_string(),
             format!("{ram_limit_mb}m"),
             "--tmpfs".to_string(),
@@ -287,7 +295,9 @@ impl SandboxSession for DockerSandboxSession {
             "NET_ADMIN".to_string(),
         ];
 
-        if use_host_net {
+        // On Linux `--network host` shares loopback directly; on macOS/Windows Docker Desktop
+        // bridge port-forwarding + host-gateway gives host/LAN access while keeping loopback ports working.
+        if use_host_net && cfg!(target_os = "linux") {
             let vnc_rfb_port = free_loopback_port()?;
             args.extend([
                 "--network".to_string(),
@@ -305,6 +315,8 @@ impl SandboxSession for DockerSandboxSession {
                 format!("127.0.0.1:{agent_port}:7070"),
                 "-p".to_string(),
                 format!("127.0.0.1:{vnc_ws_port}:6080"),
+                "--add-host".to_string(),
+                "host.pysand.internal:host-gateway".to_string(),
             ]);
             if net_policy == NetworkPolicy::Offline {
                 args.push("--network".to_string());
@@ -316,7 +328,56 @@ impl SandboxSession for DockerSandboxSession {
             args.push("all".to_string());
         }
 
-        args.push("python:3.12-slim".to_string());
+        const BASE_IMAGE: &str = "python:3.12-slim";
+        let has_image = docker_cmd(&docker)
+            .args(["image", "inspect", BASE_IMAGE])
+            .output()
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !has_image {
+            if net_policy == NetworkPolicy::Offline {
+                return Err(format!(
+                    "Docker image '{BASE_IMAGE}' is not cached locally and Network Policy is Strict Offline. Run once with network enabled or run `docker pull {BASE_IMAGE}`."
+                ));
+            }
+            let _ = app.emit(
+                "sandbox://console",
+                ConsoleLine {
+                    timestamp: Utc::now().format("%H:%M:%S").to_string(),
+                    stream: "system".to_string(),
+                    text: format!("Pulling Docker base image {BASE_IMAGE} (first-time setup)..."),
+                },
+            );
+            let mut pull_out = docker_cmd(&docker)
+                .args(["pull", BASE_IMAGE])
+                .output()
+                .await
+                .map_err(|e| format!("Failed to invoke docker pull: {e}"))?;
+            if !pull_out.status.success() {
+                let err_txt = String::from_utf8_lossy(&pull_out.stderr).to_string();
+                if err_txt.contains("docker-credential-") || err_txt.contains("credentials") {
+                    let anon_cfg = std::env::temp_dir().join(format!("pysand-docker-cfg-{}", Utc::now().timestamp_millis()));
+                    let _ = std::fs::create_dir_all(&anon_cfg);
+                    let _ = std::fs::write(anon_cfg.join("config.json"), b"{\"auths\":{}}");
+                    pull_out = docker_cmd(&docker)
+                        .env("DOCKER_CONFIG", &anon_cfg)
+                        .args(["pull", BASE_IMAGE])
+                        .output()
+                        .await
+                        .map_err(|e| format!("Failed to pull {BASE_IMAGE}: {e}"))?;
+                    let _ = std::fs::remove_dir_all(&anon_cfg);
+                }
+                if !pull_out.status.success() {
+                    return Err(format!(
+                        "Docker pull failed for '{BASE_IMAGE}': {}",
+                        String::from_utf8_lossy(&pull_out.stderr)
+                    ));
+                }
+            }
+        }
+
+        args.push(BASE_IMAGE.to_string());
         args.push("sleep".to_string());
         args.push("infinity".to_string());
 
@@ -332,7 +393,7 @@ impl SandboxSession for DockerSandboxSession {
             },
         );
 
-        let out = Command::new(&docker)
+        let out = docker_cmd(&docker)
             .args(&args)
             .output()
             .await
@@ -349,14 +410,14 @@ impl SandboxSession for DockerSandboxSession {
         self.vnc_ws_port = Some(vnc_ws_port);
 
         // Stream agent.py directly into container memory/tmpfs without mounting any host files.
-        let mut exec_child = Command::new(&docker)
+        let mut exec_child = docker_cmd(&docker)
             .args([
                 "exec",
                 "-i",
                 &cid,
                 "sh",
                 "-c",
-                "mkdir -p /opt/pysand-agent /run/sandbox && cat > /opt/pysand-agent/agent.py && nohup python3 /opt/pysand-agent/agent.py >/tmp/agent.log 2>&1 &",
+                "mkdir -p /opt/pysand-agent /run/sandbox && cat > /opt/pysand-agent/agent.py",
             ])
             .stdin(Stdio::piped())
             .spawn()
@@ -364,7 +425,29 @@ impl SandboxSession for DockerSandboxSession {
         if let Some(mut stdin) = exec_child.stdin.take() {
             let _ = stdin.write_all(GUEST_AGENT_PY.as_bytes()).await;
         }
-        let _ = exec_child.wait().await;
+        let upload_status = exec_child
+            .wait()
+            .await
+            .map_err(|e| format!("Failed waiting for agent upload into Docker container: {e}"))?;
+        if !upload_status.success() {
+            return Err("Failed writing guest agent into Docker container.".to_string());
+        }
+
+        let launch_status = docker_cmd(&docker)
+            .args([
+                "exec",
+                "-d",
+                &cid,
+                "sh",
+                "-c",
+                "python3 /opt/pysand-agent/agent.py >/tmp/agent.log 2>&1",
+            ])
+            .status()
+            .await
+            .map_err(|e| format!("Failed to launch guest agent inside Docker container: {e}"))?;
+        if !launch_status.success() {
+            return Err("Failed launching guest agent daemon inside Docker container.".to_string());
+        }
 
         let mut connected = false;
         for _ in 0..40 {
