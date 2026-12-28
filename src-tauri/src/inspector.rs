@@ -147,7 +147,11 @@ pub fn collect_staged_files(
     for up in uploaded_files {
         let clean = up.relative_path.trim_start_matches('/').replace('\\', "/");
         if !clean.is_empty() {
-            out.push((clean, up.bytes.clone()));
+            if let Some(existing) = out.iter_mut().find(|(p, _)| p == &clean) {
+                existing.1 = up.bytes.clone();
+            } else {
+                out.push((clean, up.bytes.clone()));
+            }
         }
     }
 
@@ -446,5 +450,30 @@ mod tests {
         assert!(report.suggested_system_packages.contains(&"ffmpeg".to_string()));
         assert!(!report.suggested_system_packages.contains(&"git".to_string()));
         assert!(report.third_party_imports.is_empty());
+    }
+
+    #[test]
+    fn collect_staged_files_uploads_override_host_files() {
+        let dir = std::env::temp_dir().join(format!("pysand-stage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("script.py");
+        std::fs::write(&file_path, b"print('original')").unwrap();
+
+        let dir_name = dir.file_name().unwrap().to_string_lossy().to_string();
+        let override_rel = format!("{dir_name}/script.py");
+        let collected = collect_staged_files(
+            &[dir.to_string_lossy().to_string()],
+            &[crate::models::StagedUploadFile {
+                relative_path: override_rel.clone(),
+                bytes: b"print('edited')".to_vec(),
+            }],
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].0, override_rel);
+        assert_eq!(collected[0].1, b"print('edited')");
     }
 }

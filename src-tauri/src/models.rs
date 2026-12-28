@@ -138,6 +138,8 @@ pub struct FileContentPreview {
     pub is_binary: bool,
     pub text_preview: Option<String>,
     pub hex_preview: String,
+    #[serde(default)]
+    pub content_b64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +292,72 @@ pub struct SessionStatus {
     pub vnc_ws_port: Option<u16>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SinkholeRule {
+    pub domain: String,
+    pub status_code: u16,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxSnapshotInfo {
+    pub id: String,
+    pub label: String,
+    pub timestamp: String,
+    pub file_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipPackageInfo {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqliteTableInfo {
+    pub name: String,
+    pub sql: String,
+    pub row_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqliteQueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub row_count: usize,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqliteInspectResponse {
+    pub tables: Vec<SqliteTableInfo>,
+    pub result: Option<SqliteQueryResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveEntryInfo {
+    pub path: String,
+    pub size: u64,
+    pub compressed_size: u64,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSearchMatch {
+    pub path: String,
+    pub line: usize,
+    pub column: usize,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartSandboxRequest {
@@ -314,6 +382,10 @@ pub struct StartSandboxRequest {
     pub max_runtime_sec: u32,
     #[serde(default)]
     pub enable_https_decrypt: bool,
+    #[serde(default)]
+    pub enable_honeypot: bool,
+    #[serde(default)]
+    pub sinkhole_rules: Vec<SinkholeRule>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -335,6 +407,10 @@ pub struct RerunSandboxRequest {
     pub max_runtime_sec: u32,
     #[serde(default)]
     pub enable_https_decrypt: bool,
+    #[serde(default)]
+    pub enable_honeypot: bool,
+    #[serde(default)]
+    pub sinkhole_rules: Vec<SinkholeRule>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

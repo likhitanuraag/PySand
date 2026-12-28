@@ -3,18 +3,24 @@ import {
   Activity,
   AlertTriangle,
   BookmarkPlus,
+  Camera,
   Cpu,
   DownloadCloud,
+  FileCode2,
   FileDown,
+  FlaskConical,
   Gauge,
   HardDrive,
   Loader2,
   MonitorPlay,
   Network,
+  Package,
+  Palette,
   Pause,
   Play,
   RotateCcw,
   Shield,
+  ShieldAlert,
   SlidersHorizontal,
   Square,
   Terminal,
@@ -27,26 +33,33 @@ import {
   checkVmReadiness,
   closeSandboxTerminal,
   createSandboxFolder,
+  createSandboxSnapshot,
   dumpMemorySnapshot,
   exportCreatedZip,
   exportPcap,
   focusGuiWindow,
   getComputeMetrics,
+  getHostHardwareBridgeStatus,
   getHostWifiBridgeStatus,
   getSystemCapabilities,
   inspectHostPaths,
   inspectProcessMemory,
   inspectUploadedFiles,
+  installSandboxPipPackages,
   listSandboxFiles,
+  listSandboxPipPackages,
+  listSandboxSnapshots,
   openSandboxTerminal,
   pauseSandbox,
   pickFilesOrFolder,
   pickSavePath,
   previewSandboxFile,
+  previewStagedFile,
   pullSandboxFile,
   pushFilesToSandbox,
   rerunSandbox,
   resizeSandboxTerminal,
+  restoreSandboxSnapshot,
   resumeSandbox,
   runSandboxShell,
   saveBase64File,
@@ -54,6 +67,7 @@ import {
   scanProcessMemory,
   sendSandboxStdin,
   sendSandboxTerminalInput,
+  setHostHardwareBridge,
   setHostWifiBridge,
   setLiveNetworkPolicy,
   startSandbox,
@@ -61,15 +75,25 @@ import {
   subscribeDragDrop,
   subscribeSandboxEvents,
   writeSandboxFile,
+  writeSandboxFileB64,
   type StagedUploadFile,
 } from "./api/sandbox";
 import { ConsoleWorkspace, type SandboxTerminalTab } from "./components/ConsoleWorkspace";
 import { DropZone } from "./components/DropZone";
 import { FileExplorer } from "./components/FileExplorer";
+import { FileViewerTab, type OpenEditorTab } from "./components/FileViewerTab";
 import { MemoryInspector } from "./components/MemoryInspector";
 import { MetricsPane } from "./components/MetricsPane";
 import { NetworkInspector } from "./components/NetworkInspector";
 import { PreviewPane } from "./components/PreviewPane";
+import {
+  PYSAND_THEMES,
+  THEME_STORAGE_KEY,
+  applyThemeToDocument,
+  getThemeById,
+  loadSavedThemeId,
+  type ThemeId,
+} from "./themes";
 import type {
   ComputeMetrics,
   ConsoleLine,
@@ -77,16 +101,20 @@ import type {
   FileContentPreview,
   FsEvent,
   GuiWindowInfo,
+  HostHardwareBridgeStatus,
   HostWifiBridgeStatus,
   HttpTrafficEvent,
   MemorySnapshot,
   NetworkPolicy,
   PacketEvent,
+  PipPackageInfo,
   PreflightReport,
   SandboxFileEntry,
   SandboxPhase,
+  SandboxSnapshotInfo,
   SessionPreset,
   SessionStatus,
+  SinkholeRule,
   SystemCapabilities,
   VmReadiness,
 } from "./types";
@@ -104,7 +132,28 @@ function loadSavedPresets(): SessionPreset[] {
   }
 }
 
-type TabId = "console" | "preview" | "metrics" | "network" | "memory" | "events";
+type TabId = "console" | "files" | "preview" | "metrics" | "network" | "memory" | "events";
+
+function b64ToByteArray(b64: string): number[] {
+  const bin = atob(b64);
+  const arr = new Array<number>(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return arr;
+}
+
+function textToByteArray(text: string): number[] {
+  return Array.from(new TextEncoder().encode(text));
+}
+
+function bytesToBase64(bytes: number[]): string {
+  const u8 = new Uint8Array(bytes);
+  let bin = "";
+  const chunk = 8192;
+  for (let i = 0; i < u8.length; i += chunk) {
+    bin += String.fromCharCode(...u8.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
 
 const TRANSITION_PHASES: ReadonlySet<SandboxPhase> = new Set([
   "booting_vm",
@@ -136,6 +185,79 @@ function parseSystemPackagesText(raw: string): string[] {
         .filter(Boolean),
     ),
   );
+}
+
+function parseSinkholeRulesText(raw: string): SinkholeRule[] {
+  const rules: SinkholeRule[] = [];
+  for (const line of raw.split(/\r?\n|;/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx < 0) {
+      rules.push({ domain: trimmed, statusCode: 200, body: '{"sinkholed":true}' });
+      continue;
+    }
+    const domain = trimmed.slice(0, eqIdx).trim();
+    const rhs = trimmed.slice(eqIdx + 1).trim();
+    const colonMatch = rhs.match(/^(\d{3}):([\s\S]*)$/);
+    if (colonMatch) {
+      rules.push({
+        domain,
+        statusCode: Number(colonMatch[1]),
+        body: colonMatch[2] || '{"sinkholed":true}',
+      });
+    } else if (/^\d{3}$/.test(rhs)) {
+      rules.push({ domain, statusCode: Number(rhs), body: '{"sinkholed":true}' });
+    } else {
+      rules.push({ domain, statusCode: 200, body: rhs || '{"sinkholed":true}' });
+    }
+  }
+  return rules;
+}
+
+function computeBehaviorVerdict(
+  preflight: PreflightReport | null,
+  packets: PacketEvent[],
+  fsEvents: FsEvent[],
+): { label: string; cls: string; detail: string } {
+  const honeypotHits = fsEvents.filter((e) => e.op === "HONEYPOT").length;
+  if (honeypotHits > 0) {
+    return {
+      label: `HONEYPOT HIT (${honeypotHits})`,
+      cls: "badge-danger",
+      detail: "Sandbox script accessed decoy credentials, trap keys, or honeypot files!",
+    };
+  }
+  const syscallHits = fsEvents.filter((e) => e.op === "SYSCALL").length;
+  const blockedPackets = packets.filter((p) => p.action === "BLOCKED").length;
+  const highRisks = preflight?.riskFindings.filter((r) => r.severity === "HIGH").length ?? 0;
+
+  if (syscallHits >= 2 || blockedPackets >= 5) {
+    return {
+      label: "SUSPICIOUS",
+      cls: "badge-danger",
+      detail: `Sensitive syscalls (${syscallHits}) or repeated blocked outbound attempts (${blockedPackets})`,
+    };
+  }
+  if (syscallHits > 0 || blockedPackets > 0 || highRisks > 0) {
+    return {
+      label: "CAUTION",
+      cls: "badge-warn",
+      detail: `Blocked traffic (${blockedPackets}), sensitive openat (${syscallHits}), or high-risk code (${highRisks})`,
+    };
+  }
+  if (packets.length > 0) {
+    return {
+      label: "ACTIVE NET",
+      cls: "badge-info",
+      detail: `${packets.length} monitored packets captured cleanly`,
+    };
+  }
+  return {
+    label: "CLEAN",
+    cls: "badge-ok",
+    detail: "No suspicious syscalls, blocked exfiltration, or honeypot hits detected",
+  };
 }
 
 function phaseBadgeInfo(status: SessionStatus): { label: string; cls: string; spinning: boolean } {
@@ -176,17 +298,34 @@ export default function App() {
     port: 8765,
     note: "Host Wi-Fi bridge stopped",
   });
+  const [hwBridgeState, setHwBridgeState] = useState<HostHardwareBridgeStatus>({
+    running: false,
+    port: 8766,
+    mpsAvailable: false,
+    note: "Host Hardware bridge stopped",
+  });
   const [ramLimitMb, setRamLimitMb] = useState<number>(512);
   const [enableGpu, setEnableGpu] = useState<boolean>(false);
 
   const [showArgsDrawer, setShowArgsDrawer] = useState<boolean>(false);
   const [allowedDomainsText, setAllowedDomainsText] = useState<string>("");
+  const [sinkholeRulesText, setSinkholeRulesText] = useState<string>("");
+  const [enableHoneypot, setEnableHoneypot] = useState<boolean>(false);
   const [pythonVersion, setPythonVersion] = useState<string>("system");
   const [systemPackagesText, setSystemPackagesText] = useState<string>("");
   const [cliArgs, setCliArgs] = useState<string>("");
   const [envVarsText, setEnvVarsText] = useState<string>("");
   const [maxRuntimeSec, setMaxRuntimeSec] = useState<number>(0);
   const [enableHttpsDecrypt, setEnableHttpsDecrypt] = useState<boolean>(false);
+  const [snapshots, setSnapshots] = useState<SandboxSnapshotInfo[]>([]);
+  const [pipPackages, setPipPackages] = useState<PipPackageInfo[]>([]);
+  const [pipInstallText, setPipInstallText] = useState<string>("");
+  const [installingPip, setInstallingPip] = useState<boolean>(false);
+  const [editorFocusTarget, setEditorFocusTarget] = useState<{
+    path: string;
+    line: number;
+    seq: number;
+  } | null>(null);
   const [presets, setPresets] = useState<SessionPreset[]>(() => loadSavedPresets());
   const [originalTexts, setOriginalTexts] = useState<Record<string, string>>({});
   const [consoleCmdMode, setConsoleCmdMode] = useState<"shell" | "stdin">("stdin");
@@ -218,9 +357,13 @@ export default function App() {
   });
 
   const [activeTab, setActiveTab] = useState<TabId>("console");
+  const [themeId, setThemeId] = useState<ThemeId>(() => loadSavedThemeId());
+  const activeTheme = getThemeById(themeId);
   const [files, setFiles] = useState<SandboxFileEntry[]>([]);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
-  const [filePreview, setFilePreview] = useState<FileContentPreview | null>(null);
+  const [openTabs, setOpenTabs] = useState<OpenEditorTab[]>([]);
+  const [activeEditorPath, setActiveEditorPath] = useState<string | null>(null);
+  const [sandboxOverrides, setSandboxOverrides] = useState<Record<string, number[]>>({});
   const [consoleLines, setConsoleLines] = useState<ConsoleLine[]>([]);
   const [terminals, setTerminals] = useState<SandboxTerminalTab[]>([]);
   const [activeTermTab, setActiveTermTab] = useState<string>("main");
@@ -238,6 +381,12 @@ export default function App() {
   runningRef.current = status.running;
   const stagedPathsRef = useRef(stagedPaths);
   stagedPathsRef.current = stagedPaths;
+  const stagedUploadsRef = useRef(stagedUploads);
+  stagedUploadsRef.current = stagedUploads;
+  const sandboxOverridesRef = useRef(sandboxOverrides);
+  sandboxOverridesRef.current = sandboxOverrides;
+  const openTabsRef = useRef(openTabs);
+  openTabsRef.current = openTabs;
   const capsRef = useRef(capabilities);
   capsRef.current = capabilities;
   const preflightRef = useRef(preflight);
@@ -256,6 +405,15 @@ export default function App() {
   };
 
   useEffect(() => {
+    applyThemeToDocument(activeTheme);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, activeTheme.id);
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeTheme]);
+
+  useEffect(() => {
     void getSystemCapabilities()
       .then((caps) => {
         setCapabilities(caps);
@@ -269,6 +427,10 @@ export default function App() {
 
     void getHostWifiBridgeStatus()
       .then(setWifiBridgeState)
+      .catch(() => {});
+
+    void getHostHardwareBridgeStatus()
+      .then(setHwBridgeState)
       .catch(() => {});
 
     let cleanupEvents: (() => void) | undefined;
@@ -451,8 +613,62 @@ export default function App() {
     }
   };
 
-  const handleStart = async () => {
+  const buildMergedUploadsForStart = (overridesMap: Record<string, number[]>) => {
+    const merged: StagedUploadFile[] = [...stagedUploadsRef.current];
+    for (const [relativePath, bytes] of Object.entries(overridesMap)) {
+      const idx = merged.findIndex((u) => u.relativePath === relativePath);
+      if (idx >= 0) {
+        merged[idx] = { relativePath, bytes };
+      } else {
+        merged.push({ relativePath, bytes });
+      }
+    }
+    return merged;
+  };
+
+  const flushDirtyEditorTabs = async (): Promise<Record<string, number[]>> => {
+    const nextOverrides = { ...sandboxOverridesRef.current };
+    const dirtyTabs = openTabsRef.current.filter((t) => t.dirty && !t.preview.isBinary);
+    if (dirtyTabs.length === 0) return nextOverrides;
+
+    for (const tab of dirtyTabs) {
+      const bytes = textToByteArray(tab.draftText);
+      nextOverrides[tab.path] = bytes;
+      if (status.engine !== null) {
+        await writeSandboxFile(tab.path, tab.draftText);
+      }
+    }
+    sandboxOverridesRef.current = nextOverrides;
+    setSandboxOverrides(nextOverrides);
+    setOpenTabs((prev) =>
+      prev.map((t) =>
+        t.dirty && !t.preview.isBinary
+          ? {
+              ...t,
+              dirty: false,
+              preview: {
+                ...t.preview,
+                textPreview: t.draftText,
+                size: textToByteArray(t.draftText).length,
+                contentB64: bytesToBase64(textToByteArray(t.draftText)),
+              },
+            }
+          : t,
+      ),
+    );
+    return nextOverrides;
+  };
+
+  const runExecution = async (overrideEntrypoint?: string) => {
+    const targetEntry = overrideEntrypoint ?? entrypoint;
     setErrorBanner(null);
+    let effectiveOverrides = sandboxOverridesRef.current;
+    try {
+      effectiveOverrides = await flushDirtyEditorTabs();
+    } catch (err) {
+      setErrorBanner(String(err));
+      return;
+    }
     setConsoleLines([]);
     setPackets([]);
     setHttpEvents([]);
@@ -475,8 +691,8 @@ export default function App() {
     try {
       const next = await startSandbox({
         paths: stagedPaths,
-        uploadedFiles: stagedUploads,
-        entrypoint,
+        uploadedFiles: buildMergedUploadsForStart(effectiveOverrides),
+        entrypoint: targetEntry,
         engineMode,
         networkPolicy,
         allowedDomains: parseSystemPackagesText(allowedDomainsText),
@@ -488,6 +704,8 @@ export default function App() {
         envVars: parseEnvVarsText(envVarsText),
         maxRuntimeSec,
         enableHttpsDecrypt,
+        enableHoneypot,
+        sinkholeRules: parseSinkholeRulesText(sinkholeRulesText),
       });
       setStatus((prev) => ({
         ...prev,
@@ -517,12 +735,16 @@ export default function App() {
     }
   };
 
-  const handleRerun = async () => {
+  const handleStart = () => void runExecution();
+
+  const handleRerun = async (overrideEntrypoint?: string) => {
+    const targetEntry = overrideEntrypoint ?? entrypoint;
     setErrorBanner(null);
     setActiveTab("console");
     try {
+      await flushDirtyEditorTabs();
       const next = await rerunSandbox({
-        entrypoint,
+        entrypoint: targetEntry,
         networkPolicy,
         allowedDomains: parseSystemPackagesText(allowedDomainsText),
         pythonVersion,
@@ -531,10 +753,23 @@ export default function App() {
         envVars: parseEnvVarsText(envVarsText),
         maxRuntimeSec,
         enableHttpsDecrypt,
+        enableHoneypot,
+        sinkholeRules: parseSinkholeRulesText(sinkholeRulesText),
       });
       setStatus((prev) => ({ ...prev, ...next }));
     } catch (err) {
       setErrorBanner(String(err));
+    }
+  };
+
+  const handleRunTarget = async (targetEntry: string) => {
+    if (targetEntry !== "__pytest__") {
+      setEntrypoint(targetEntry);
+    }
+    if (hasActiveSession) {
+      await handleRerun(targetEntry);
+    } else {
+      await runExecution(targetEntry);
     }
   };
 
@@ -585,6 +820,8 @@ export default function App() {
       envVars: parseEnvVarsText(envVarsText),
       maxRuntimeSec: 0,
       enableHttpsDecrypt,
+      enableHoneypot,
+      sinkholeRules: parseSinkholeRulesText(sinkholeRulesText),
     });
     setStatus((prev) => ({ ...prev, ...next }));
   };
@@ -606,18 +843,35 @@ export default function App() {
 
   const handleCreateSandboxFile = async (path: string) => {
     setErrorBanner(null);
-    await ensureSessionBooted();
-    const starter = path.endsWith(".py")
+    const cleanPath = path.trim().replace(/^\/+/, "");
+    if (!cleanPath) return;
+    const starter = cleanPath.endsWith(".py")
       ? "# Created inside PySand RAM\nprint('Hello from PySand!')\n"
       : "";
-    const updated = await writeSandboxFile(path, starter);
-    setFiles(updated);
-    if (path.endsWith(".py")) {
-      setEntrypoint(path);
+    const bytes = textToByteArray(starter);
+    setSandboxOverrides((prev) => ({ ...prev, [cleanPath]: bytes }));
+    if (hasActiveSession) {
+      const updated = await writeSandboxFile(cleanPath, starter);
+      setFiles(updated);
+    } else {
+      setFiles((prev) => {
+        if (prev.some((f) => f.path === cleanPath)) return prev;
+        return [
+          ...prev,
+          {
+            path: cleanPath,
+            size: bytes.length,
+            isDir: false,
+            modifiedAt: "created",
+            origin: "created",
+          },
+        ];
+      });
     }
-    const preview = await previewSandboxFile(path);
-    setSelectedFile(path);
-    setFilePreview(preview);
+    if (cleanPath.endsWith(".py")) {
+      setEntrypoint(cleanPath);
+    }
+    await handleInspectFile(cleanPath);
   };
 
   const handleCreateSandboxFolder = async (path: string) => {
@@ -637,6 +891,64 @@ export default function App() {
     }
   };
 
+  const handleToggleHostHwBridge = async () => {
+    setErrorBanner(null);
+    try {
+      const next = await setHostHardwareBridge(!hwBridgeState.running);
+      setHwBridgeState(next);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleCreateSnapshot = async () => {
+    setErrorBanner(null);
+    try {
+      const label = `Checkpoint ${snapshots.length + 1}`;
+      const next = await createSandboxSnapshot(label);
+      setSnapshots(next);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleRestoreSnapshot = async (snapshotId: string) => {
+    setErrorBanner(null);
+    try {
+      const updated = await restoreSandboxSnapshot(snapshotId);
+      setFiles(updated);
+      const list = await listSandboxSnapshots();
+      setSnapshots(list);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleRefreshPip = async () => {
+    try {
+      const pkgs = await listSandboxPipPackages();
+      setPipPackages(pkgs);
+    } catch {
+      // ignore when session inactive
+    }
+  };
+
+  const handleInstallPip = async () => {
+    const pkgs = parseSystemPackagesText(pipInstallText);
+    if (pkgs.length === 0) return;
+    setErrorBanner(null);
+    setInstallingPip(true);
+    try {
+      await installSandboxPipPackages(pkgs);
+      setPipInstallText("");
+      await handleRefreshPip();
+    } catch (err) {
+      setErrorBanner(String(err));
+    } finally {
+      setInstallingPip(false);
+    }
+  };
+
   const handleNetworkPolicyChange = async (nextPolicy: NetworkPolicy) => {
     setNetworkPolicy(nextPolicy);
     if (nextPolicy === "allowlist") {
@@ -645,6 +957,10 @@ export default function App() {
     try {
       const bridgeState = await setHostWifiBridge(nextPolicy === "host_network");
       setWifiBridgeState(bridgeState);
+      if (nextPolicy !== "host_network" && hwBridgeState.running) {
+        const hwState = await setHostHardwareBridge(false);
+        setHwBridgeState(hwState);
+      }
     } catch (err) {
       setErrorBanner(String(err));
     }
@@ -678,6 +994,8 @@ export default function App() {
       envVarsText,
       maxRuntimeSec,
       enableHttpsDecrypt,
+      enableHoneypot,
+      sinkholeRulesText,
     };
     const next = [...presets.filter((p) => p.name !== preset.name), preset];
     setPresets(next);
@@ -698,6 +1016,8 @@ export default function App() {
     setEnvVarsText(p.envVarsText);
     setMaxRuntimeSec(p.maxRuntimeSec);
     setEnableHttpsDecrypt(p.enableHttpsDecrypt);
+    setEnableHoneypot(Boolean(p.enableHoneypot));
+    setSinkholeRulesText(p.sinkholeRulesText ?? "");
     void setHostWifiBridge(p.networkPolicy === "host_network")
       .then(setWifiBridgeState)
       .catch(() => {});
@@ -807,9 +1127,20 @@ export default function App() {
         port: 8765,
         note: "Host Wi-Fi bridge stopped",
       });
+      setHwBridgeState({
+        running: false,
+        port: 8766,
+        mpsAvailable: false,
+        note: "Host Hardware bridge stopped",
+      });
+      setSnapshots([]);
+      setPipPackages([]);
+      setEditorFocusTarget(null);
       setFiles([]);
       setSelectedFile(null);
-      setFilePreview(null);
+      setOpenTabs([]);
+      setActiveEditorPath(null);
+      setSandboxOverrides({});
       setMemorySnapshot(null);
       setMetricsHistory([]);
       setStagedPaths([]);
@@ -829,17 +1160,50 @@ export default function App() {
     }
   };
 
-  const handleInspectFile = async (path: string) => {
+  const loadPreviewForPath = async (path: string): Promise<FileContentPreview> => {
+    if (hasActiveSession) {
+      try {
+        return await previewSandboxFile(path);
+      } catch {
+        // Fallback to staged host/upload preview if file was added before boot
+      }
+    }
+    return previewStagedFile({
+      paths: stagedPathsRef.current,
+      uploadedFiles: buildMergedUploadsForStart(sandboxOverridesRef.current),
+      path,
+    });
+  };
+
+  const handleInspectFile = async (path: string, line?: number) => {
     setSelectedFile(path);
+    setActiveTab("files");
+    if (line && line > 0) {
+      setEditorFocusTarget({ path, line, seq: Date.now() });
+    }
+    const existing = openTabsRef.current.find((t) => t.path === path);
+    if (existing) {
+      setActiveEditorPath(path);
+      return;
+    }
     try {
-      const preview = await previewSandboxFile(path);
+      const preview = await loadPreviewForPath(path);
       if (preview.textPreview !== null && !(path in originalTexts)) {
         const entry = files.find((f) => f.path === path);
         if (!entry || entry.origin === "pushed") {
           setOriginalTexts((prev) => ({ ...prev, [path]: preview.textPreview as string }));
         }
       }
-      setFilePreview(preview);
+      setOpenTabs((prev) => [
+        ...prev.filter((t) => t.path !== path),
+        {
+          path,
+          preview,
+          draftText: preview.textPreview ?? "",
+          dirty: false,
+        },
+      ]);
+      setActiveEditorPath(path);
     } catch (err) {
       setErrorBanner(String(err));
     }
@@ -847,10 +1211,112 @@ export default function App() {
 
   const handleSaveFileEdit = async (path: string, content: string) => {
     setErrorBanner(null);
-    const updated = await writeSandboxFile(path, content);
-    setFiles(updated);
-    const refreshed = await previewSandboxFile(path);
-    setFilePreview(refreshed);
+    const bytes = textToByteArray(content);
+    const b64 = bytesToBase64(bytes);
+    const nextOverrides = { ...sandboxOverridesRef.current, [path]: bytes };
+    sandboxOverridesRef.current = nextOverrides;
+    setSandboxOverrides(nextOverrides);
+
+    if (hasActiveSession) {
+      const updated = await writeSandboxFile(path, content);
+      setFiles(updated);
+      const refreshed = await previewSandboxFile(path);
+      setOpenTabs((prev) =>
+        prev.map((t) =>
+          t.path === path ? { ...t, preview: refreshed, draftText: content, dirty: false } : t,
+        ),
+      );
+    } else {
+      setFiles((prev) =>
+        prev.map((f) =>
+          f.path === path ? { ...f, size: bytes.length, origin: "modified" } : f,
+        ),
+      );
+      setOpenTabs((prev) =>
+        prev.map((t) =>
+          t.path === path
+            ? {
+                ...t,
+                preview: {
+                  ...t.preview,
+                  size: bytes.length,
+                  isBinary: false,
+                  textPreview: content,
+                  contentB64: b64,
+                },
+                draftText: content,
+                dirty: false,
+              }
+            : t,
+        ),
+      );
+    }
+  };
+
+  const handleSaveBinaryEdit = async (path: string, contentB64: string) => {
+    setErrorBanner(null);
+    const bytes = b64ToByteArray(contentB64);
+    const nextOverrides = { ...sandboxOverridesRef.current, [path]: bytes };
+    sandboxOverridesRef.current = nextOverrides;
+    setSandboxOverrides(nextOverrides);
+
+    if (hasActiveSession) {
+      const updated = await writeSandboxFileB64(path, contentB64);
+      setFiles(updated);
+      const refreshed = await previewSandboxFile(path);
+      setOpenTabs((prev) =>
+        prev.map((t) => (t.path === path ? { ...t, preview: refreshed, dirty: false } : t)),
+      );
+    } else {
+      setFiles((prev) =>
+        prev.map((f) =>
+          f.path === path ? { ...f, size: bytes.length, origin: "modified" } : f,
+        ),
+      );
+      setOpenTabs((prev) =>
+        prev.map((t) =>
+          t.path === path
+            ? {
+                ...t,
+                preview: {
+                  ...t.preview,
+                  size: bytes.length,
+                  contentB64,
+                },
+                dirty: false,
+              }
+            : t,
+        ),
+      );
+    }
+  };
+
+  const handleRevertFile = async (path: string) => {
+    const orig = originalTexts[path];
+    if (orig === undefined) return;
+    setErrorBanner(null);
+    const nextOverrides = { ...sandboxOverridesRef.current };
+    delete nextOverrides[path];
+    sandboxOverridesRef.current = nextOverrides;
+    setSandboxOverrides(nextOverrides);
+
+    if (hasActiveSession) {
+      const updated = await writeSandboxFile(path, orig);
+      setFiles(updated);
+      const refreshed = await previewSandboxFile(path);
+      setOpenTabs((prev) =>
+        prev.map((t) =>
+          t.path === path ? { ...t, preview: refreshed, draftText: orig, dirty: false } : t,
+        ),
+      );
+    } else {
+      const refreshed = await loadPreviewForPath(path);
+      setOpenTabs((prev) =>
+        prev.map((t) =>
+          t.path === path ? { ...t, preview: refreshed, draftText: orig, dirty: false } : t,
+        ),
+      );
+    }
   };
 
   const handlePullFile = async (sandboxPath: string) => {
@@ -893,17 +1359,25 @@ export default function App() {
   const showPhaseStrip = status.phase !== "idle";
   const hasActiveSession = status.engine !== null;
   const highRisks = preflight?.riskFindings.filter((r) => r.severity === "HIGH").length ?? 0;
+  const verdict = computeBehaviorVerdict(preflight, packets, fsEvents);
+  const hasTestFiles = files.some((f) => !f.isDir && /(^|\/)(test_[^/]+|[^/]+_test)\.py$/i.test(f.path));
 
   return (
     <div className="pysand-shell">
       <header className="topbar">
         <div className="brand">
-          <Shield size={18} color="#38bdf8" />
+          <Shield size={18} color="var(--accent-fg)" />
           <span>PySand</span>
           {capabilities && (
             <span
               className={`badge ${capabilities.gpuSupported ? "badge-ok" : "badge-info"}`}
-              title={capabilities.gpuReason}
+              title={[
+                capabilities.gpuReason,
+                `VM: ${capabilities.vmImageReady ? "Ready" : "Pending"}`,
+                `Docker: ${capabilities.dockerRunning ? "Running" : capabilities.dockerInstalled ? "Stopped" : "Not Installed"}`,
+                wifiBridgeState.note,
+                hwBridgeState.note,
+              ].join(" • ")}
             >
               {capabilities.computeLabel}
             </span>
@@ -913,6 +1387,9 @@ export default function App() {
               <Loader2 size={11} style={{ animation: "spin 1s linear infinite" }} />
             )}
             {badge.label}
+          </span>
+          <span className={`badge ${verdict.cls}`} title={verdict.detail}>
+            <ShieldAlert size={11} /> {verdict.label}
           </span>
           {preflight && status.phase === "idle" && (
             <span className="badge badge-info">UI: {preflight.detectedUiKind}</span>
@@ -930,7 +1407,7 @@ export default function App() {
         </div>
 
         <div className="controls">
-          <label style={{ fontSize: 11, color: "#94a3b8" }}>Entry:</label>
+          <label style={{ fontSize: 11, color: "var(--text-muted)" }}>Entry:</label>
           {preflight && preflight.entryCandidates.length > 1 ? (
             <select
               value={entrypoint}
@@ -964,7 +1441,7 @@ export default function App() {
           </select>
 
           <label
-            style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, color: "#cbd5e1" }}
+            style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, color: "var(--text-primary)" }}
             title={capabilities?.gpuReason ?? "GPU passthrough via Docker"}
           >
             <input
@@ -989,23 +1466,42 @@ export default function App() {
           </select>
 
           {networkPolicy === "host_network" && (
-            <button
-              type="button"
-              onClick={() => void handleToggleHostWifiBridge()}
-              title={
-                wifiBridgeState.note ||
-                "Toggle PySand's built-in read-only Host Wi-Fi Bridge on 127.0.0.1:8765"
-              }
-              style={{
-                borderColor: wifiBridgeState.running ? "#166534" : "#334155",
-                background: wifiBridgeState.running ? "#052e16" : "#0f172a",
-                color: wifiBridgeState.running ? "#86efac" : "#94a3b8",
-                fontSize: 11,
-                padding: "4px 8px",
-              }}
-            >
-              <Wifi size={12} /> {wifiBridgeState.running ? "Host Wi-Fi (:8765) ON" : "Host Wi-Fi OFF"}
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => void handleToggleHostWifiBridge()}
+                title={
+                  wifiBridgeState.note ||
+                  "Toggle PySand's built-in read-only Host Wi-Fi Bridge on 127.0.0.1:8765"
+                }
+                style={{
+                  borderColor: wifiBridgeState.running ? "var(--ok-fg)" : "var(--border-strong)",
+                  background: wifiBridgeState.running ? "var(--ok-bg)" : "var(--btn-bg)",
+                  color: wifiBridgeState.running ? "var(--ok-fg)" : "var(--text-muted)",
+                  fontSize: 11,
+                  padding: "4px 8px",
+                }}
+              >
+                <Wifi size={12} /> {wifiBridgeState.running ? "Host Wi-Fi (:8765) ON" : "Host Wi-Fi OFF"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleToggleHostHwBridge()}
+                title={
+                  hwBridgeState.note ||
+                  "Opt-in Host Audio/Camera/Metal diagnostics bridge on 127.0.0.1:8766"
+                }
+                style={{
+                  borderColor: hwBridgeState.running ? "var(--ok-fg)" : "var(--border-strong)",
+                  background: hwBridgeState.running ? "var(--ok-bg)" : "var(--btn-bg)",
+                  color: hwBridgeState.running ? "var(--ok-fg)" : "var(--text-muted)",
+                  fontSize: 11,
+                  padding: "4px 8px",
+                }}
+              >
+                <Cpu size={12} /> {hwBridgeState.running ? "Host HW (:8766) ON" : "Host HW OFF"}
+              </button>
+            </>
           )}
 
           <input
@@ -1019,35 +1515,71 @@ export default function App() {
             style={{ width: 72 }}
             title="RAM Limit (MB)"
           />
-          <span style={{ fontSize: 11, color: "#94a3b8" }}>MB</span>
+          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>MB</span>
 
           <button
             type="button"
-            onClick={() => setShowArgsDrawer((v) => !v)}
-            title="Configure CLI args, Env Vars, Max Timeout, and HTTPS MITM decryption"
+            className={showArgsDrawer ? "primary" : ""}
+            onClick={() => {
+              const next = !showArgsDrawer;
+              setShowArgsDrawer(next);
+              if (next && hasActiveSession) {
+                void listSandboxSnapshots().then(setSnapshots).catch(() => {});
+                void handleRefreshPip();
+              }
+            }}
+            title="Configure Python version, Honeypot, DNS Sinkhole, Checkpoints, Live Pip, and HTTPS MITM"
           >
-            <SlidersHorizontal size={13} /> Args / Limits
+            <SlidersHorizontal size={13} /> Dev / Limits
           </button>
+
+          {hasTestFiles && (
+            <button
+              type="button"
+              disabled={status.running}
+              onClick={() => void handleRunTarget("__pytest__")}
+              title="Run pytest across your staged Python project inside the sandbox"
+            >
+              <FlaskConical size={13} /> Pytest
+            </button>
+          )}
 
           {!status.running ? (
             <>
-              {hasActiveSession && (
+              {hasActiveSession ? (
+                <>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => void handleRerun()}
+                    title="Re-Run inside active sandbox with your saved file edits & cached virtualenv"
+                  >
+                    <RotateCcw size={13} /> Re-Run Isolated
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleStart}
+                    disabled={loadingFiles}
+                    title="Boot a clean fresh sandbox (keeps your saved PySand file edits)"
+                  >
+                    <Play size={13} /> Fresh Boot
+                  </button>
+                </>
+              ) : (
                 <button
                   type="button"
-                  onClick={handleRerun}
-                  title="Warm Re-Run inside already booted sandbox & cached virtualenv"
+                  className="primary"
+                  onClick={handleStart}
+                  disabled={
+                    loadingFiles ||
+                    (stagedPaths.length === 0 &&
+                      stagedUploads.length === 0 &&
+                      Object.keys(sandboxOverrides).length === 0)
+                  }
                 >
-                  <RotateCcw size={13} /> Warm Re-Run
+                  <Play size={13} /> Run Isolated
                 </button>
               )}
-              <button
-                type="button"
-                className="primary"
-                onClick={handleStart}
-                disabled={loadingFiles || (stagedPaths.length === 0 && stagedUploads.length === 0)}
-              >
-                <Play size={13} /> Run Isolated
-              </button>
             </>
           ) : (
             <>
@@ -1082,6 +1614,25 @@ export default function App() {
           >
             <Trash2 size={13} /> {wiping ? "Wiping..." : "Wipe All"}
           </button>
+
+          <label
+            style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, color: "var(--text-muted)" }}
+            title="Switch PySand color theme"
+          >
+            <Palette size={13} color={activeTheme.swatch} />
+            <select
+              value={themeId}
+              onChange={(e) => setThemeId(e.target.value as ThemeId)}
+              style={{ fontSize: 11, padding: "4px 8px" }}
+              title="Color Theme"
+            >
+              {PYSAND_THEMES.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
       </header>
 
@@ -1092,14 +1643,14 @@ export default function App() {
             alignItems: "center",
             gap: 12,
             padding: "8px 16px",
-            background: "#0b1220",
-            borderBottom: "1px solid #1e293b",
+            background: "var(--bg-sidebar)",
+            borderBottom: "1px solid var(--border)",
             flexWrap: "wrap",
             fontSize: 12,
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <label style={{ color: "#94a3b8" }}>Python:</label>
+            <label style={{ color: "var(--text-muted)" }}>Python:</label>
             <select
               value={pythonVersion}
               onChange={(e) => setPythonVersion(e.target.value)}
@@ -1114,7 +1665,7 @@ export default function App() {
           </div>
           {networkPolicy === "allowlist" && (
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <label style={{ color: "#7dd3fc" }}>Allow Domains:</label>
+              <label style={{ color: "var(--info-fg)" }}>Allow Domains:</label>
               <input
                 type="text"
                 placeholder="pypi.org, api.github.com"
@@ -1126,7 +1677,7 @@ export default function App() {
             </div>
           )}
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <label style={{ color: "#94a3b8" }}>OS Packages (apt):</label>
+            <label style={{ color: "var(--text-muted)" }}>OS Packages (apt):</label>
             <input
               type="text"
               placeholder="network-manager ffmpeg nmap"
@@ -1137,7 +1688,7 @@ export default function App() {
             />
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <label style={{ color: "#94a3b8" }}>CLI Args:</label>
+            <label style={{ color: "var(--text-muted)" }}>CLI Args:</label>
             <input
               type="text"
               placeholder="--port 8080 --verbose"
@@ -1147,7 +1698,7 @@ export default function App() {
             />
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <label style={{ color: "#94a3b8" }}>Env Vars (KEY=VAL):</label>
+            <label style={{ color: "var(--text-muted)" }}>Env Vars (KEY=VAL):</label>
             <textarea
               rows={1}
               placeholder="API_KEY=demo&#10;DEBUG=1"
@@ -1156,9 +1707,9 @@ export default function App() {
               style={{
                 width: 220,
                 height: 28,
-                background: "#020617",
-                color: "#e2e8f0",
-                border: "1px solid #334155",
+                background: "var(--bg-input)",
+                color: "var(--text-primary)",
+                border: "1px solid var(--border-strong)",
                 borderRadius: 6,
                 padding: "4px 8px",
                 fontSize: 11,
@@ -1167,7 +1718,7 @@ export default function App() {
             />
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <label style={{ color: "#94a3b8" }}>Max Time (s):</label>
+            <label style={{ color: "var(--text-muted)" }}>Max Time (s):</label>
             <input
               type="number"
               min={0}
@@ -1179,7 +1730,7 @@ export default function App() {
             />
           </div>
           <label
-            style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "#cbd5e1" }}
+            style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--text-primary)" }}
             title="Start a temporary per-session MITM CA & local HTTPS proxy inside the sandbox to inspect encrypted TLS URLs and payloads"
           >
             <input
@@ -1189,6 +1740,84 @@ export default function App() {
             />
             HTTPS Decrypt (Ephemeral MITM)
           </label>
+          <label
+            style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--text-primary)" }}
+            title="Plant decoy AWS/OpenAI/GitHub tokens & trap RSA/wallet files to flag exfiltration attempts immediately"
+          >
+            <input
+              type="checkbox"
+              checked={enableHoneypot}
+              onChange={(e) => setEnableHoneypot(e.target.checked)}
+            />
+            Honeypot Decoys
+          </label>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <label style={{ color: "var(--text-muted)" }}>Sinkhole DNS:</label>
+            <input
+              type="text"
+              placeholder='evil.com=200:{"ok":true}'
+              value={sinkholeRulesText}
+              onChange={(e) => setSinkholeRulesText(e.target.value)}
+              style={{ width: 210 }}
+              title="Redirect domains to mock local HTTP server inside sandbox (domain=code:body, separated by ; or newlines)"
+            />
+          </div>
+          {hasActiveSession && (
+            <>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <button
+                  type="button"
+                  onClick={() => void handleCreateSnapshot()}
+                  style={{ padding: "4px 8px", fontSize: 11 }}
+                  title="Capture a RAM workspace checkpoint in the active sandbox"
+                >
+                  <Camera size={12} /> Snapshot ({snapshots.length})
+                </button>
+                {snapshots.length > 0 && (
+                  <select
+                    value=""
+                    onChange={(e) => {
+                      if (e.target.value) void handleRestoreSnapshot(e.target.value);
+                    }}
+                    style={{ fontSize: 11, padding: "4px 8px" }}
+                    title="Restore workspace files from a saved checkpoint"
+                  >
+                    <option value="">Restore checkpoint...</option>
+                    {snapshots.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.label} ({s.timestamp}, {s.fileCount} files)
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <Package size={12} color="var(--text-muted)" />
+                <input
+                  type="text"
+                  placeholder="pip install requests..."
+                  value={pipInstallText}
+                  onChange={(e) => setPipInstallText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleInstallPip();
+                    }
+                  }}
+                  style={{ width: 145, fontSize: 11 }}
+                  title={`Installed packages (${pipPackages.length}): ${pipPackages.slice(0, 8).map((p) => `${p.name}==${p.version}`).join(", ")}`}
+                />
+                <button
+                  type="button"
+                  disabled={installingPip || !pipInstallText.trim()}
+                  onClick={() => void handleInstallPip()}
+                  style={{ padding: "4px 8px", fontSize: 11 }}
+                >
+                  {installingPip ? "Installing..." : `Pip Install (${pipPackages.length})`}
+                </button>
+              </div>
+            </>
+          )}
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <select
               value=""
@@ -1225,25 +1854,32 @@ export default function App() {
             justifyContent: "space-between",
             padding: "6px 16px",
             fontSize: 12,
-            borderBottom: "1px solid #1e293b",
+            borderBottom: "1px solid var(--border)",
             background:
               status.phase === "failed"
-                ? "#450a0a"
+                ? "var(--danger-bg)"
                 : status.phase === "completed"
-                  ? "#064e3b55"
+                  ? "var(--ok-bg)"
                   : status.phase === "paused"
-                    ? "#451a0355"
-                    : "#0f172a",
-            color: status.phase === "failed" ? "#fecaca" : "#cbd5e1",
+                    ? "var(--warn-bg)"
+                    : "var(--bg-surface)",
+            color:
+              status.phase === "failed"
+                ? "var(--danger-fg)"
+                : status.phase === "completed"
+                  ? "var(--ok-fg)"
+                  : status.phase === "paused"
+                    ? "var(--warn-fg)"
+                    : "var(--text-primary)",
           }}
         >
           <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
             {badge.spinning && (
-              <Loader2 size={13} color="#38bdf8" style={{ animation: "spin 1s linear infinite" }} />
+              <Loader2 size={13} color="var(--accent-fg)" style={{ animation: "spin 1s linear infinite" }} />
             )}
             <b>Status:</b> {status.phaseDetail}
           </span>
-          <span style={{ fontSize: 11, color: "#94a3b8" }}>
+          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
             Engine: {status.engine ?? "—"} • Network:{" "}
             {status.networkPolicy === "host_network"
               ? "Host & LAN Allowed (Direct)"
@@ -1262,11 +1898,11 @@ export default function App() {
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            background: "#1e293b",
-            color: "#e2e8f0",
+            background: "var(--bg-surface)",
+            color: "var(--text-primary)",
             padding: "8px 16px",
             fontSize: 12,
-            borderBottom: "1px solid #334155",
+            borderBottom: "1px solid var(--border-strong)",
           }}
         >
           <span>
@@ -1288,11 +1924,11 @@ export default function App() {
       {errorBanner && (
         <div
           style={{
-            background: "#450a0a",
-            color: "#fecaca",
+            background: "var(--danger-bg)",
+            color: "var(--danger-fg)",
             padding: "8px 16px",
             fontSize: 12,
-            borderBottom: "1px solid #7f1d1d",
+            borderBottom: "1px solid var(--danger-fg)",
           }}
         >
           {errorBanner}
@@ -1311,7 +1947,7 @@ export default function App() {
           />
 
           {preflight && (
-            <div style={{ padding: "0 12px 10px", fontSize: 11, color: "#94a3b8" }}>
+            <div style={{ padding: "0 12px 10px", fontSize: 11, color: "var(--text-muted)" }}>
               <div>{preflight.reason}</div>
               {preflight.thirdPartyImports.length > 0 && (
                 <div style={{ marginTop: 4 }}>
@@ -1319,7 +1955,7 @@ export default function App() {
                 </div>
               )}
               {preflight.suggestedSystemPackages.length > 0 && (
-                <div style={{ marginTop: 4, color: "#7dd3fc" }}>
+                <div style={{ marginTop: 4, color: "var(--info-fg)" }}>
                   Auto OS tools (apt): <code>{preflight.suggestedSystemPackages.join(", ")}</code>
                 </div>
               )}
@@ -1329,8 +1965,8 @@ export default function App() {
                     marginTop: 8,
                     padding: "6px 8px",
                     borderRadius: 6,
-                    background: highRisks > 0 ? "#450a0a55" : "#451a0355",
-                    border: `1px solid ${highRisks > 0 ? "#7f1d1d" : "#78350f"}`,
+                    background: highRisks > 0 ? "var(--danger-bg)" : "var(--warn-bg)",
+                    border: `1px solid ${highRisks > 0 ? "var(--danger-fg)" : "var(--warn-fg)"}`,
                   }}
                 >
                   <div
@@ -1339,7 +1975,7 @@ export default function App() {
                       justifyContent: "space-between",
                       alignItems: "center",
                       cursor: "pointer",
-                      color: highRisks > 0 ? "#fca5a5" : "#fcd34d",
+                      color: highRisks > 0 ? "var(--danger-fg)" : "var(--warn-fg)",
                       fontWeight: 600,
                     }}
                     onClick={() => setShowRiskDetails((v) => !v)}
@@ -1352,7 +1988,7 @@ export default function App() {
                   {showRiskDetails && (
                     <div style={{ marginTop: 6, maxHeight: 140, overflowY: "auto" }}>
                       {preflight.riskFindings.map((rf, idx) => (
-                        <div key={idx} style={{ marginBottom: 4, fontSize: 10, color: "#e2e8f0" }}>
+                        <div key={idx} style={{ marginBottom: 4, fontSize: 10, color: "var(--text-primary)" }}>
                           <span
                             className={`badge ${
                               rf.severity === "HIGH"
@@ -1382,13 +2018,12 @@ export default function App() {
             files={files}
             loadingFiles={loadingFiles}
             selectedPath={selectedFile}
-            preview={filePreview}
-            originalTexts={originalTexts}
+            dirtyPaths={new Set(openTabs.filter((t) => t.dirty).map((t) => t.path))}
+            editedPaths={new Set(Object.keys(sandboxOverrides))}
             running={status.running}
             hasActiveSession={hasActiveSession}
             onRefresh={() => listSandboxFiles().then(setFiles)}
             onInspectFile={handleInspectFile}
-            onSaveFileEdit={handleSaveFileEdit}
             onCreateFile={handleCreateSandboxFile}
             onCreateFolder={handleCreateSandboxFolder}
             onPullFile={handlePullFile}
@@ -1405,6 +2040,19 @@ export default function App() {
             >
               <Terminal size={13} /> Console ({consoleLines.length}
               {terminals.length > 0 ? ` • ${terminals.length} term` : ""})
+            </button>
+            <button
+              type="button"
+              className={`tab-btn ${activeTab === "files" ? "active" : ""}`}
+              onClick={() => setActiveTab("files")}
+            >
+              <FileCode2 size={13} /> Files &amp; Editor
+              {openTabs.length > 0 && (
+                <span className={`badge ${openTabs.some((t) => t.dirty) ? "badge-warn" : "badge-info"}`}>
+                  {openTabs.length}
+                  {openTabs.some((t) => t.dirty) ? " *" : ""}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -1430,21 +2078,21 @@ export default function App() {
                 void refreshMetricsNow();
               }}
             >
-              <Gauge size={13} /> CPU &amp; GPU Metrics
+              <Gauge size={13} /> CPU &amp; GPU
             </button>
             <button
               type="button"
               className={`tab-btn ${activeTab === "network" ? "active" : ""}`}
               onClick={() => setActiveTab("network")}
             >
-              <Network size={13} /> Packets &amp; Network ({packets.length})
+              <Network size={13} /> Packets ({packets.length})
             </button>
             <button
               type="button"
               className={`tab-btn ${activeTab === "memory" ? "active" : ""}`}
               onClick={() => setActiveTab("memory")}
             >
-              <Cpu size={13} /> RAM &amp; Memory Inspector
+              <Cpu size={13} /> RAM &amp; Memory
             </button>
             <button
               type="button"
@@ -1477,6 +2125,50 @@ export default function App() {
                 setTerminals((prev) => prev.map((t) => (t.termId === termId ? { ...t, output: "" } : t)))
               }
               onCloseTerminal={(termId) => void handleCloseTerminal(termId)}
+              onJumpToLocation={(p, ln) => void handleInspectFile(p, ln)}
+              xtermTheme={activeTheme.xterm}
+            />
+          )}
+
+          {activeTab === "files" && (
+            <FileViewerTab
+              openTabs={openTabs}
+              activePath={activeEditorPath}
+              files={files}
+              stagedPaths={stagedPaths}
+              uploadedFiles={buildMergedUploadsForStart(sandboxOverrides)}
+              originalTexts={originalTexts}
+              editedPaths={new Set(Object.keys(sandboxOverrides))}
+              focusTarget={editorFocusTarget}
+              hasTestFiles={hasTestFiles}
+              running={status.running}
+              onSelectTab={(p) => {
+                setActiveEditorPath(p);
+                setSelectedFile(p);
+              }}
+              onCloseTab={(p) => {
+                setOpenTabs((prev) => {
+                  const next = prev.filter((t) => t.path !== p);
+                  if (activeEditorPath === p) {
+                    setActiveEditorPath(next[next.length - 1]?.path ?? null);
+                  }
+                  return next;
+                });
+              }}
+              onOpenFile={(p, ln) => void handleInspectFile(p, ln)}
+              onChangeDraftText={(p, nextText) => {
+                setOpenTabs((prev) =>
+                  prev.map((t) =>
+                    t.path === p ? { ...t, draftText: nextText, dirty: nextText !== (t.preview.textPreview ?? "") } : t,
+                  ),
+                );
+              }}
+              onSaveText={handleSaveFileEdit}
+              onSaveBinary={handleSaveBinaryEdit}
+              onRevertFile={handleRevertFile}
+              onPullFile={handlePullFile}
+              onRunFile={(p) => void handleRunTarget(p)}
+              onRunPytest={() => void handleRunTarget("__pytest__")}
             />
           )}
 
@@ -1567,7 +2259,7 @@ export default function App() {
                             className={`badge ${
                               e.op === "EXEC" || e.op === "SPAWN"
                                 ? "badge-warn"
-                                : e.op === "CONNECT" || e.op === "SYSCALL"
+                                : e.op === "CONNECT" || e.op === "SYSCALL" || e.op === "HONEYPOT"
                                   ? "badge-danger"
                                   : "badge-info"
                             }`}
@@ -1576,7 +2268,7 @@ export default function App() {
                           </span>
                         </td>
                         <td>{e.path}</td>
-                        <td style={{ color: "#94a3b8" }}>{e.detail}</td>
+                        <td style={{ color: "var(--text-muted)" }}>{e.detail}</td>
                       </tr>
                     ))
                   )}

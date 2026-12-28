@@ -39,10 +39,10 @@ function Sparkline({
   return (
     <div className="stat-card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
-        <span style={{ color: "#94a3b8", fontWeight: 600 }}>{label}</span>
-        <span style={{ fontWeight: 700 }}>{latest.toFixed(1)}</span>
+        <span style={{ color: "var(--text-muted)", fontWeight: 600 }}>{label}</span>
+        <span style={{ fontWeight: 700, color: "var(--text-strong)" }}>{latest.toFixed(1)}</span>
       </div>
-      <svg viewBox={`0 0 ${width} ${height}`} style={{ width: "100%", height: 74, background: "#020617", borderRadius: 6 }}>
+      <svg viewBox={`0 0 ${width} ${height}`} style={{ width: "100%", height: 74, background: "var(--bg-input)", border: "1px solid var(--border)", borderRadius: 6 }}>
         <polyline fill="none" stroke={color} strokeWidth="2.2" points={points} />
       </svg>
     </div>
@@ -63,14 +63,14 @@ export function MetricsPane({ capabilities, history, running, onRefresh }: Metri
           alignItems: "center",
           justifyContent: "space-between",
           padding: "10px 14px",
-          borderBottom: "1px solid #1e293b",
-          background: "#0f172a",
+          borderBottom: "1px solid var(--border)",
+          background: "var(--bg-surface)",
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <Gauge size={16} color="#38bdf8" />
-          <span style={{ fontSize: 13, fontWeight: 700 }}>
-            Compute Capabilities & Live CPU / GPU Telemetry
+          <Gauge size={16} color="var(--accent-fg)" />
+          <span style={{ fontSize: 13, fontWeight: 700, color: "var(--text-strong)" }}>
+            Compute Capabilities &amp; Live CPU / GPU Telemetry
           </span>
           {capabilities && (
             <span className={`badge ${capabilities.gpuSupported ? "badge-ok" : "badge-info"}`}>
@@ -84,8 +84,8 @@ export function MetricsPane({ capabilities, history, running, onRefresh }: Metri
       </div>
 
       {capabilities && (
-        <div style={{ padding: 12, borderBottom: "1px solid #1e293b", background: "#0b1120" }}>
-          <div style={{ fontSize: 12, marginBottom: 8, color: "#cbd5e1" }}>
+        <div style={{ padding: 12, borderBottom: "1px solid var(--border)", background: "var(--bg-sidebar)" }}>
+          <div style={{ fontSize: 12, marginBottom: 8, color: "var(--text-primary)" }}>
             {capabilities.gpuReason}
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -173,7 +173,7 @@ export function MetricsPane({ capabilities, history, running, onRefresh }: Metri
             <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6 }}>
               Attached Sandbox GPU: {latest.gpu.name}
             </div>
-            <div style={{ fontSize: 12, color: "#94a3b8", display: "flex", gap: 16 }}>
+            <div style={{ fontSize: 12, color: "var(--text-muted)", display: "flex", gap: 16 }}>
               <span>Utilization: {latest.gpu.utilizationPercent.toFixed(1)}%</span>
               <span>
                 VRAM: {latest.gpu.vramUsedMb} / {latest.gpu.vramTotalMb} MB

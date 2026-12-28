@@ -73,7 +73,8 @@ export function NetworkInspector({
           alignItems: "center",
           justifyContent: "space-between",
           padding: "10px 12px",
-          borderBottom: "1px solid #1e293b",
+          borderBottom: "1px solid var(--border)",
+          background: "var(--bg-surface)",
           gap: 10,
           flexWrap: "wrap",
         }}
@@ -117,7 +118,7 @@ export function NetworkInspector({
 
       {subTab === "packets" ? (
         <div className="split-2">
-          <div className="scroll-area" style={{ borderRight: "1px solid #1e293b" }}>
+          <div className="scroll-area" style={{ borderRight: "1px solid var(--border)" }}>
             <table className="data-table">
               <thead>
                 <tr>
@@ -132,7 +133,7 @@ export function NetworkInspector({
               <tbody>
                 {filtered.length === 0 ? (
                   <tr>
-                    <td colSpan={6} style={{ color: "#64748b", padding: 16 }}>
+                    <td colSpan={6} style={{ color: "var(--text-dim)", padding: 16 }}>
                       No packets captured. In Strict Offline mode, all outbound network access is blocked.
                     </td>
                   </tr>
@@ -143,7 +144,7 @@ export function NetworkInspector({
                       onClick={() => setSelected(pkt)}
                       style={{
                         cursor: "pointer",
-                        background: selected?.id === pkt.id ? "#1e3a8a44" : undefined,
+                        background: selected?.id === pkt.id ? "var(--bg-selected)" : undefined,
                       }}
                     >
                       <td>{pkt.timestamp}</td>
@@ -152,7 +153,7 @@ export function NetworkInspector({
                       <td>
                         <div>{pkt.src} → {pkt.dst}</div>
                         {(pkt.url || pkt.domain) && (
-                          <div style={{ fontSize: 10, color: "#38bdf8" }}>{pkt.url ?? pkt.domain}</div>
+                          <div style={{ fontSize: 10, color: "var(--accent-fg)" }}>{pkt.url ?? pkt.domain}</div>
                         )}
                       </td>
                       <td>{pkt.bytes} B</td>
@@ -174,36 +175,36 @@ export function NetworkInspector({
             </table>
           </div>
 
-          <div className="scroll-area" style={{ background: "#020617" }}>
+          <div className="scroll-area" style={{ background: "var(--bg-input)" }}>
             <div className="panel-header">
-              <span>Packet Payload & Hex Inspector</span>
+              <span>Packet Payload &amp; Hex Inspector</span>
             </div>
             {selected ? (
               <div style={{ padding: 12 }}>
-                <div style={{ fontSize: 12, marginBottom: 10, color: "#94a3b8" }}>
+                <div style={{ fontSize: 12, marginBottom: 10, color: "var(--text-muted)" }}>
                   Packet #{selected.id} • {selected.direction} • {selected.protocol} • {selected.src} →{" "}
                   {selected.dst} ({selected.bytes} bytes)
                   {(selected.url || selected.domain) && (
-                    <div style={{ color: "#38bdf8", marginTop: 4 }}>
+                    <div style={{ color: "var(--accent-fg)", marginTop: 4 }}>
                       Target: {selected.url ?? selected.domain}
                     </div>
                   )}
                 </div>
-                <div style={{ fontSize: 11, fontWeight: 700, color: "#94a3b8", marginBottom: 4 }}>
+                <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-muted)", marginBottom: 4 }}>
                   ASCII Preview
                 </div>
-                <pre className="mono-box" style={{ background: "#0f172a", borderRadius: 6, marginBottom: 12 }}>
+                <pre className="mono-box" style={{ background: "var(--bg-surface)", border: "1px solid var(--border)", borderRadius: 6, marginBottom: 12 }}>
                   {selected.asciiPreview || "(empty / encrypted payload)"}
                 </pre>
-                <div style={{ fontSize: 11, fontWeight: 700, color: "#94a3b8", marginBottom: 4 }}>
+                <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-muted)", marginBottom: 4 }}>
                   Hex Dump
                 </div>
-                <pre className="mono-box" style={{ background: "#0f172a", borderRadius: 6 }}>
+                <pre className="mono-box" style={{ background: "var(--bg-surface)", border: "1px solid var(--border)", borderRadius: 6 }}>
                   {selected.hexPreview}
                 </pre>
               </div>
             ) : (
-              <div style={{ padding: 16, fontSize: 12, color: "#64748b" }}>
+              <div style={{ padding: 16, fontSize: 12, color: "var(--text-dim)" }}>
                 Select any captured packet on the left to inspect its raw hex bytes and decoded ASCII payload.
               </div>
             )}
@@ -227,7 +228,7 @@ export function NetworkInspector({
             <tbody>
               {httpEvents.length === 0 ? (
                 <tr>
-                  <td colSpan={5} style={{ padding: 14, color: "#64748b" }}>
+                  <td colSpan={5} style={{ padding: 14, color: "var(--text-dim)" }}>
                     No decrypted HTTP/HTTPS transactions recorded yet. Enable "HTTPS Decrypt (MITM)" in Args &amp; Limits before running to inspect TLS bodies.
                   </td>
                 </tr>
@@ -240,9 +241,9 @@ export function NetworkInspector({
                         {h.scheme.toUpperCase()} {h.method}
                       </span>
                     </td>
-                    <td style={{ color: "#38bdf8", wordBreak: "break-all" }}>{h.url}</td>
+                    <td style={{ color: "var(--accent-fg)", wordBreak: "break-all" }}>{h.url}</td>
                     <td>{h.statusCode ?? "—"}</td>
-                    <td style={{ color: "#94a3b8", fontSize: 11 }}>{h.detail}</td>
+                    <td style={{ color: "var(--text-muted)", fontSize: 11 }}>{h.detail}</td>
                   </tr>
                 ))
               )}
@@ -265,7 +266,7 @@ export function NetworkInspector({
             <tbody>
               {domainRows.length === 0 ? (
                 <tr>
-                  <td colSpan={5} style={{ padding: 14, color: "#64748b" }}>
+                  <td colSpan={5} style={{ padding: 14, color: "var(--text-dim)" }}>
                     No DNS hostnames or TLS SNI handshakes observed yet.
                   </td>
                 </tr>
@@ -274,9 +275,9 @@ export function NetworkInspector({
                   <tr key={i}>
                     <td>{d.timestamp}</td>
                     <td>{d.kind}</td>
-                    <td style={{ color: "#7dd3fc" }}>{d.domainOrUrl}</td>
+                    <td style={{ color: "var(--accent-fg)" }}>{d.domainOrUrl}</td>
                     <td>{d.status}</td>
-                    <td style={{ color: "#94a3b8" }}>{d.detail}</td>
+                    <td style={{ color: "var(--text-muted)" }}>{d.detail}</td>
                   </tr>
                 ))
               )}

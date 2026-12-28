@@ -15,7 +15,8 @@ use crate::{
     models::{
         CapturedWindowEndpoint, ConsoleLine, FsEvent, GuiWindowInfo, HttpTrafficEvent,
         MemoryInspectResult, MemoryScanMatch, MemorySnapshot, NetworkPolicy, PacketEvent,
-        ResolvedEngine, SandboxFileEntry, SessionStatus, TermInfo, TermOutputEvent,
+        PipPackageInfo, ResolvedEngine, SandboxFileEntry, SandboxSnapshotInfo, SessionStatus,
+        SinkholeRule, TermInfo, TermOutputEvent,
     },
     vm_driver::spawn_agent_port_tunnel,
 };
@@ -32,6 +33,8 @@ pub struct StartRunOptions {
     pub env_vars: Vec<(String, String)>,
     pub max_runtime_sec: u32,
     pub enable_https_decrypt: bool,
+    pub enable_honeypot: bool,
+    pub sinkhole_rules: Vec<SinkholeRule>,
 }
 
 impl StartRunOptions {
@@ -55,6 +58,8 @@ impl StartRunOptions {
             "envVars": env_map,
             "maxRuntimeSec": max_sec,
             "enableHttpsDecrypt": self.enable_https_decrypt,
+            "enableHoneypot": self.enable_honeypot,
+            "sinkholeRules": self.sinkhole_rules,
         })
     }
 }
@@ -207,6 +212,46 @@ pub trait SandboxSession: Send + Sync {
             .agent_port()
             .ok_or_else(|| "Sandbox is not running".to_string())?;
         agent_rpc_call(port, json!({ "op": "focus_window", "winId": win_id })).await?;
+        Ok(())
+    }
+
+    async fn snapshot_list(&self) -> Result<Vec<SandboxSnapshotInfo>, String> {
+        let port = self
+            .agent_port()
+            .ok_or_else(|| "Sandbox is not running".to_string())?;
+        let resp = agent_rpc_call(port, json!({ "op": "snapshot_list" })).await?;
+        serde_json::from_value(resp["snapshots"].clone()).map_err(|e| e.to_string())
+    }
+
+    async fn snapshot_create(&self, label: Option<&str>) -> Result<Vec<SandboxSnapshotInfo>, String> {
+        let port = self
+            .agent_port()
+            .ok_or_else(|| "Sandbox is not running".to_string())?;
+        let resp = agent_rpc_call(port, json!({ "op": "snapshot_create", "label": label })).await?;
+        serde_json::from_value(resp["snapshots"].clone()).map_err(|e| e.to_string())
+    }
+
+    async fn snapshot_restore(&self, snapshot_id: &str) -> Result<(), String> {
+        let port = self
+            .agent_port()
+            .ok_or_else(|| "Sandbox is not running".to_string())?;
+        agent_rpc_call(port, json!({ "op": "snapshot_restore", "snapshotId": snapshot_id })).await?;
+        Ok(())
+    }
+
+    async fn pip_list(&self) -> Result<Vec<PipPackageInfo>, String> {
+        let port = self
+            .agent_port()
+            .ok_or_else(|| "Sandbox is not running".to_string())?;
+        let resp = agent_rpc_call(port, json!({ "op": "pip_list" })).await?;
+        serde_json::from_value(resp["packages"].clone()).map_err(|e| e.to_string())
+    }
+
+    async fn pip_install(&self, packages: Vec<String>) -> Result<(), String> {
+        let port = self
+            .agent_port()
+            .ok_or_else(|| "Sandbox is not running".to_string())?;
+        agent_rpc_call(port, json!({ "op": "pip_install", "packages": packages })).await?;
         Ok(())
     }
 

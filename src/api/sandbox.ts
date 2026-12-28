@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
+  ArchiveEntryInfo,
   CapturedWindowEndpoint,
   ComputeMetrics,
   ConsoleLine,
@@ -10,6 +11,7 @@ import type {
   FileContentPreview,
   FsEvent,
   GuiWindowInfo,
+  HostHardwareBridgeStatus,
   HostWifiBridgeStatus,
   HttpTrafficEvent,
   MemoryInspectResult,
@@ -17,9 +19,14 @@ import type {
   MemorySnapshot,
   NetworkPolicy,
   PacketEvent,
+  PipPackageInfo,
   PreflightWithFiles,
+  ProjectSearchMatch,
   SandboxFileEntry,
+  SandboxSnapshotInfo,
   SessionStatus,
+  SinkholeRule,
+  SqliteInspectResponse,
   SystemCapabilities,
   TermInfo,
   TermOutputEvent,
@@ -92,6 +99,8 @@ export async function startSandbox(params: {
   envVars: [string, string][];
   maxRuntimeSec: number;
   enableHttpsDecrypt: boolean;
+  enableHoneypot: boolean;
+  sinkholeRules: SinkholeRule[];
 }): Promise<SessionStatus> {
   return invoke<SessionStatus>("start_sandbox", { request: params });
 }
@@ -106,6 +115,8 @@ export async function rerunSandbox(params: {
   envVars: [string, string][];
   maxRuntimeSec: number;
   enableHttpsDecrypt: boolean;
+  enableHoneypot: boolean;
+  sinkholeRules: SinkholeRule[];
 }): Promise<SessionStatus> {
   return invoke<SessionStatus>("rerun_sandbox", { request: params });
 }
@@ -184,12 +195,27 @@ export async function writeSandboxFile(path: string, content: string): Promise<S
   return invoke<SandboxFileEntry[]>("write_sandbox_file", { path, content });
 }
 
+export async function writeSandboxFileB64(
+  path: string,
+  contentB64: string,
+): Promise<SandboxFileEntry[]> {
+  return invoke<SandboxFileEntry[]>("write_sandbox_file_b64", { path, contentB64 });
+}
+
 export async function listSandboxFiles(): Promise<SandboxFileEntry[]> {
   return invoke<SandboxFileEntry[]>("list_sandbox_files");
 }
 
 export async function previewSandboxFile(path: string): Promise<FileContentPreview> {
   return invoke<FileContentPreview>("preview_sandbox_file", { path });
+}
+
+export async function previewStagedFile(params: {
+  paths: string[];
+  uploadedFiles: StagedUploadFile[];
+  path: string;
+}): Promise<FileContentPreview> {
+  return invoke<FileContentPreview>("preview_staged_file", params);
 }
 
 export async function pullSandboxFile(sandboxPath: string, destinationPath: string): Promise<void> {
@@ -226,6 +252,59 @@ export async function getHostWifiBridgeStatus(): Promise<HostWifiBridgeStatus> {
 
 export async function setHostWifiBridge(enabled: boolean): Promise<HostWifiBridgeStatus> {
   return invoke<HostWifiBridgeStatus>("set_host_wifi_bridge", { enabled });
+}
+
+export async function getHostHardwareBridgeStatus(): Promise<HostHardwareBridgeStatus> {
+  return invoke<HostHardwareBridgeStatus>("get_host_hardware_bridge_status");
+}
+
+export async function setHostHardwareBridge(enabled: boolean): Promise<HostHardwareBridgeStatus> {
+  return invoke<HostHardwareBridgeStatus>("set_host_hardware_bridge", { enabled });
+}
+
+export async function listSandboxSnapshots(): Promise<SandboxSnapshotInfo[]> {
+  return invoke<SandboxSnapshotInfo[]>("list_sandbox_snapshots");
+}
+
+export async function createSandboxSnapshot(label?: string): Promise<SandboxSnapshotInfo[]> {
+  return invoke<SandboxSnapshotInfo[]>("create_sandbox_snapshot", { label });
+}
+
+export async function restoreSandboxSnapshot(snapshotId: string): Promise<SandboxFileEntry[]> {
+  return invoke<SandboxFileEntry[]>("restore_sandbox_snapshot", { snapshotId });
+}
+
+export async function listSandboxPipPackages(): Promise<PipPackageInfo[]> {
+  return invoke<PipPackageInfo[]>("list_sandbox_pip_packages");
+}
+
+export async function installSandboxPipPackages(packages: string[]): Promise<void> {
+  return invoke<void>("install_sandbox_pip_packages", { packages });
+}
+
+export async function inspectSqliteFile(params: {
+  path: string;
+  paths: string[];
+  uploadedFiles: StagedUploadFile[];
+  sql?: string;
+}): Promise<SqliteInspectResponse> {
+  return invoke<SqliteInspectResponse>("inspect_sqlite_file", params);
+}
+
+export async function inspectArchiveFile(params: {
+  path: string;
+  paths: string[];
+  uploadedFiles: StagedUploadFile[];
+}): Promise<ArchiveEntryInfo[]> {
+  return invoke<ArchiveEntryInfo[]>("inspect_archive_file", params);
+}
+
+export async function searchSandboxProject(params: {
+  query: string;
+  paths: string[];
+  uploadedFiles: StagedUploadFile[];
+}): Promise<ProjectSearchMatch[]> {
+  return invoke<ProjectSearchMatch[]>("search_sandbox_project", params);
 }
 
 export async function stopAndWipeSandbox(): Promise<SessionStatus> {

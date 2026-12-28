@@ -92,6 +92,7 @@ export interface FileContentPreview {
   isBinary: boolean;
   textPreview: string | null;
   hexPreview: string;
+  contentB64?: string | null;
 }
 
 export interface PacketEvent {
@@ -123,6 +124,63 @@ export interface HostWifiBridgeStatus {
   external: boolean;
   port: number;
   note: string;
+}
+
+export interface HostHardwareBridgeStatus {
+  running: boolean;
+  port: number;
+  mpsAvailable: boolean;
+  note: string;
+}
+
+export interface SinkholeRule {
+  domain: string;
+  statusCode: number;
+  body: string;
+}
+
+export interface SandboxSnapshotInfo {
+  id: string;
+  label: string;
+  timestamp: string;
+  fileCount: number;
+}
+
+export interface PipPackageInfo {
+  name: string;
+  version: string;
+}
+
+export interface SqliteTableInfo {
+  name: string;
+  sql: string;
+  rowCount: number;
+}
+
+export interface SqliteQueryResult {
+  columns: string[];
+  rows: string[][];
+  rowCount: number;
+  note: string;
+}
+
+export interface SqliteInspectResponse {
+  tables: SqliteTableInfo[];
+  result: SqliteQueryResult | null;
+}
+
+export interface ArchiveEntryInfo {
+  path: string;
+  size: number;
+  compressedSize: number;
+  isDir: boolean;
+}
+
+export interface ProjectSearchMatch {
+  path: string;
+  line: number;
+  column: number;
+  text: string;
 }
 
 export interface ProcessInfo {
@@ -180,11 +238,24 @@ export interface SessionPreset {
   envVarsText: string;
   maxRuntimeSec: number;
   enableHttpsDecrypt: boolean;
+  enableHoneypot?: boolean;
+  sinkholeRulesText?: string;
 }
 
 export interface FsEvent {
   timestamp: string;
-  op: "OPEN" | "READ" | "WRITE" | "CREATE" | "DELETE" | "MKDIR" | "SPAWN" | "EXEC" | "CONNECT" | "SYSCALL";
+  op:
+    | "OPEN"
+    | "READ"
+    | "WRITE"
+    | "CREATE"
+    | "DELETE"
+    | "MKDIR"
+    | "SPAWN"
+    | "EXEC"
+    | "CONNECT"
+    | "SYSCALL"
+    | "HONEYPOT";
   path: string;
   detail: string;
 }

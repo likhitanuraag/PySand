@@ -1,10 +1,17 @@
 use std::{
     fs::File,
-    io::{BufWriter, Write},
+    io::{BufWriter, Cursor, Write},
     path::Path,
 };
 
-use crate::models::{FileContentPreview, PacketEvent};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use rusqlite::{Connection, OpenFlags, types::ValueRef};
+use zip::ZipArchive;
+
+use crate::models::{
+    ArchiveEntryInfo, FileContentPreview, PacketEvent, SqliteInspectResponse, SqliteQueryResult,
+    SqliteTableInfo,
+};
 
 pub fn format_hex_dump(bytes: &[u8], limit: usize) -> String {
     let slice = &bytes[..bytes.len().min(limit)];
@@ -25,12 +32,20 @@ pub fn format_hex_dump(bytes: &[u8], limit: usize) -> String {
 }
 
 pub fn build_file_preview(path: &str, bytes: &[u8]) -> FileContentPreview {
-    let sample = &bytes[..bytes.len().min(128 * 1024)];
-    let is_binary = sample.contains(&0) || std::str::from_utf8(sample).is_err();
+    const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_B64_BYTES: usize = 25 * 1024 * 1024;
+    let probe = &bytes[..bytes.len().min(64 * 1024)];
+    let is_binary = probe.contains(&0) || std::str::from_utf8(probe).is_err();
     let text_preview = if is_binary {
         None
     } else {
-        Some(String::from_utf8_lossy(sample).into_owned())
+        let slice = &bytes[..bytes.len().min(MAX_TEXT_BYTES)];
+        Some(String::from_utf8_lossy(slice).into_owned())
+    };
+    let content_b64 = if bytes.len() <= MAX_B64_BYTES {
+        Some(BASE64.encode(bytes))
+    } else {
+        None
     };
     FileContentPreview {
         path: path.to_string(),
@@ -38,6 +53,7 @@ pub fn build_file_preview(path: &str, bytes: &[u8]) -> FileContentPreview {
         is_binary,
         text_preview,
         hex_preview: format_hex_dump(bytes, 4096),
+        content_b64,
     }
 }
 
@@ -155,9 +171,148 @@ pub fn write_stored_zip(entries: &[(String, Vec<u8>)], destination: &Path) -> Re
     Ok(entries.len())
 }
 
+/// Inspects an in-memory SQLite database read-only, listing tables and running an optional read-only query.
+pub fn inspect_sqlite_bytes(bytes: &[u8], sql_opt: Option<&str>) -> Result<SqliteInspectResponse, String> {
+    let tmp_path = std::env::temp_dir().join(format!(
+        "pysand-sqlite-{}-{}.db",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    std::fs::write(&tmp_path, bytes).map_err(|e| format!("Failed staging temporary SQLite view: {e}"))?;
+
+    let inspect_res = (|| -> Result<SqliteInspectResponse, String> {
+        let conn = Connection::open_with_flags(
+            &tmp_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("Invalid or unreadable SQLite file: {e}"))?;
+
+        let mut tables = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            for item in rows {
+                let (name, sql) = item.map_err(|e| e.to_string())?;
+                let escaped = name.replace('"', "\"\"");
+                let count_q = format!("SELECT COUNT(*) FROM \"{escaped}\"");
+                let row_count: i64 = conn.query_row(&count_q, [], |r| r.get(0)).unwrap_or(0);
+                tables.push(SqliteTableInfo {
+                    name,
+                    sql,
+                    row_count,
+                });
+            }
+        }
+
+        let default_sql = tables
+            .first()
+            .map(|t| format!("SELECT * FROM \"{}\" LIMIT 100", t.name.replace('"', "\"\"")));
+        let query_str = sql_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or(default_sql);
+
+        let result = if let Some(q) = query_str {
+            let upper = q.trim_start().to_uppercase();
+            if !upper.starts_with("SELECT") && !upper.starts_with("PRAGMA") && !upper.starts_with("EXPLAIN") {
+                return Err("Read-only inspector only permits SELECT, PRAGMA, or EXPLAIN queries.".to_string());
+            }
+            let mut stmt = conn.prepare(&q).map_err(|e| format!("SQL error: {e}"))?;
+            let columns: Vec<String> = stmt.column_names().iter().map(|s| (*s).to_string()).collect();
+            let col_count = columns.len();
+            let mut qrows = stmt.query([]).map_err(|e| format!("SQL query failed: {e}"))?;
+            let mut out_rows = Vec::new();
+            while let Some(row) = qrows.next().map_err(|e| e.to_string())? {
+                if out_rows.len() >= 300 {
+                    break;
+                }
+                let mut vals = Vec::with_capacity(col_count);
+                for idx in 0..col_count {
+                    let s = match row.get_ref(idx).unwrap_or(ValueRef::Null) {
+                        ValueRef::Null => "NULL".to_string(),
+                        ValueRef::Integer(i) => i.to_string(),
+                        ValueRef::Real(f) => format!("{f}"),
+                        ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                        ValueRef::Blob(b) => format!("<BLOB {} B>", b.len()),
+                    };
+                    vals.push(s);
+                }
+                out_rows.push(vals);
+            }
+            let row_count = out_rows.len();
+            Some(SqliteQueryResult {
+                columns,
+                rows: out_rows,
+                row_count,
+                note: format!("Showing {row_count} row(s) from read-only query"),
+            })
+        } else {
+            None
+        };
+
+        Ok(SqliteInspectResponse { tables, result })
+    })();
+
+    let _ = std::fs::remove_file(&tmp_path);
+    inspect_res
+}
+
+/// Lists entries inside an in-memory `.zip` / `.whl` archive cleanly without extracting to host.
+pub fn inspect_zip_bytes(bytes: &[u8]) -> Result<Vec<ArchiveEntryInfo>, String> {
+    let cursor = Cursor::new(bytes);
+    let mut archive = ZipArchive::new(cursor).map_err(|e| format!("Invalid ZIP/wheel archive: {e}"))?;
+    let mut out = Vec::new();
+    let max_entries = archive.len().min(500);
+    for i in 0..max_entries {
+        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        out.push(ArchiveEntryInfo {
+            path: entry.name().to_string(),
+            size: entry.size(),
+            compressed_size: entry.compressed_size(),
+            is_dir: entry.is_dir(),
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_and_zip_inspectors_work_readonly() {
+        let tmp = std::env::temp_dir().join(format!("pysand-sql-unit-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        {
+            let conn = Connection::open(&tmp).unwrap();
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)", [])
+                .unwrap();
+            conn.execute("INSERT INTO items (label) VALUES ('alpha'), ('beta')", [])
+                .unwrap();
+        }
+        let db_bytes = std::fs::read(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let inspected = inspect_sqlite_bytes(&db_bytes, None).unwrap();
+        assert_eq!(inspected.tables.len(), 1);
+        assert_eq!(inspected.tables[0].name, "items");
+        assert_eq!(inspected.tables[0].row_count, 2);
+        assert_eq!(inspected.result.as_ref().unwrap().row_count, 2);
+        assert!(inspect_sqlite_bytes(&db_bytes, Some("DROP TABLE items")).is_err());
+
+        let ztmp = std::env::temp_dir().join(format!("pysand-arc-unit-{}.zip", std::process::id()));
+        write_stored_zip(&[("a/hello.txt".into(), b"hi".to_vec())], &ztmp).unwrap();
+        let zbytes = std::fs::read(&ztmp).unwrap();
+        let _ = std::fs::remove_file(&ztmp);
+        let zentries = inspect_zip_bytes(&zbytes).unwrap();
+        assert_eq!(zentries.len(), 1);
+        assert_eq!(zentries[0].path, "a/hello.txt");
+    }
 
     #[test]
     fn stored_zip_writes_valid_headers_and_payloads() {

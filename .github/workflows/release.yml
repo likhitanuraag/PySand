@@ -73,7 +73,7 @@ jobs:
           hdiutil create -volname "PySand" \
             -srcfolder src-tauri/target/release/bundle/macos/PySand.app \
             -ov -format UDZO \
-            src-tauri/target/release/bundle/dmg/PySand_0.2.0_aarch64_ci.dmg
+            src-tauri/target/release/bundle/dmg/PySand_0.3.0_aarch64_ci.dmg
 
       - name: Upload Release Artifacts
         uses: actions/upload-artifact@v4

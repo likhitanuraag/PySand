@@ -210,9 +210,9 @@ export function DropZone({
       onDrop={handleDrop}
     >
       {loadingFiles ? (
-        <Loader2 size={26} color="#38bdf8" style={{ marginBottom: 6, animation: "spin 1s linear infinite" }} />
+        <Loader2 size={26} color="var(--accent-fg)" style={{ marginBottom: 6, animation: "spin 1s linear infinite" }} />
       ) : (
-        <UploadCloud size={26} color="#38bdf8" style={{ marginBottom: 6 }} />
+        <UploadCloud size={26} color="var(--accent-fg)" style={{ marginBottom: 6 }} />
       )}
       <div style={{ fontSize: 13, fontWeight: 600 }}>
         {loadingFiles
@@ -221,7 +221,7 @@ export function DropZone({
             ? "Drop files to Push into Sandbox"
             : "Drop Python Files, Folders, or requirements.txt"}
       </div>
-      <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 4, marginBottom: 10 }}>
+      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4, marginBottom: 10 }}>
         Nothing is stored or executed on your host OS.
       </div>
       <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap" }}>
@@ -233,7 +233,7 @@ export function DropZone({
         </button>
       </div>
       <div style={{ marginTop: 8, display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}>
-        <Sparkles size={12} color="#38bdf8" />
+        <Sparkles size={12} color="var(--accent-fg)" />
         <select
           value=""
           disabled={loadingFiles}

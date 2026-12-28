@@ -111,15 +111,15 @@ function VncSurface({
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, border: "1px solid #1e293b" }}>
+    <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, border: "1px solid var(--border)" }}>
       <div
         style={{
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
           padding: "4px 10px",
-          background: "#0b1220",
-          borderBottom: "1px solid #1e293b",
+          background: "var(--bg-surface)",
+          borderBottom: "1px solid var(--border)",
           fontSize: 11,
           gap: 6,
         }}
@@ -206,10 +206,10 @@ export function PreviewPane({
     return (
       <div
         className="tab-content"
-        style={{ alignItems: "center", justifyContent: "center", color: "#64748b", padding: 24, textAlign: "center" }}
+        style={{ alignItems: "center", justifyContent: "center", color: "var(--text-dim)", padding: 24, textAlign: "center" }}
       >
         <Monitor size={36} style={{ marginBottom: 10, opacity: 0.6 }} />
-        <div style={{ fontSize: 14, fontWeight: 600, color: "#cbd5e1" }}>
+        <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text-primary)" }}>
           {running ? phaseDetail || "Waiting for Python UI (Web port or Desktop window)..." : "No Active Python UI"}
         </div>
         <div style={{ fontSize: 12, maxWidth: 460, marginTop: 6 }}>
@@ -232,8 +232,8 @@ export function PreviewPane({
           justifyContent: "space-between",
           gap: 8,
           padding: "6px 10px",
-          background: "#0f172a",
-          borderBottom: "1px solid #1e293b",
+          background: "var(--bg-surface)",
+          borderBottom: "1px solid var(--border)",
           flexWrap: "wrap",
         }}
       >
@@ -283,8 +283,8 @@ export function PreviewPane({
                   alignItems: "center",
                   borderRadius: 6,
                   overflow: "hidden",
-                  border: `1px solid ${activeView === `win:${wid}` ? "#3b82f6" : "#334155"}`,
-                  background: activeView === `win:${wid}` ? "#2563eb" : "#1e293b",
+                  border: `1px solid ${activeView === `win:${wid}` ? "var(--accent-border)" : "var(--border-strong)"}`,
+                  background: activeView === `win:${wid}` ? "var(--accent)" : "var(--btn-bg)",
                 }}
               >
                 <button
@@ -312,7 +312,7 @@ export function PreviewPane({
 
         {guiWindows.length > 0 && (
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <span style={{ fontSize: 11, color: "#94a3b8", display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <span style={{ fontSize: 11, color: "var(--text-muted)", display: "inline-flex", alignItems: "center", gap: 4 }}>
               <Layers size={11} /> Windows ({guiWindows.length}):
             </span>
             {guiWindows.map((w) => (
@@ -322,8 +322,8 @@ export function PreviewPane({
                   display: "inline-flex",
                   alignItems: "center",
                   gap: 4,
-                  background: "#0b1220",
-                  border: "1px solid #334155",
+                  background: "var(--bg-sidebar)",
+                  border: "1px solid var(--border-strong)",
                   borderRadius: 6,
                   padding: "2px 6px",
                   fontSize: 11,

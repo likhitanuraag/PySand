@@ -80,17 +80,18 @@ export function MemoryInspector({
           alignItems: "center",
           justifyContent: "space-between",
           padding: "8px 12px",
-          borderBottom: "1px solid #1e293b",
+          borderBottom: "1px solid var(--border)",
+          background: "var(--bg-surface)",
           gap: 10,
           flexWrap: "wrap",
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-          <Cpu size={14} color="#38bdf8" />
+          <Cpu size={14} color="var(--accent-fg)" />
           <span>PID {activePid || "—"}: inspect individual regions or scan all writable RAM</span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <Search size={13} color="#94a3b8" />
+          <Search size={13} color="var(--text-muted)" />
           <input
             type="text"
             placeholder="Global RAM pattern (e.g. token, http)..."
@@ -120,7 +121,7 @@ export function MemoryInspector({
       </div>
 
       <div className="split-2">
-        <div className="scroll-area" style={{ borderRight: "1px solid #1e293b" }}>
+        <div className="scroll-area" style={{ borderRight: "1px solid var(--border)" }}>
           <div className="panel-header">
             <span>Processes ({snapshot?.processes.length ?? 0})</span>
           </div>
@@ -140,13 +141,13 @@ export function MemoryInspector({
                   onClick={() => setSelectedPid(p.pid)}
                   style={{
                     cursor: "pointer",
-                    background: activePid === p.pid ? "#1e3a8a44" : undefined,
+                    background: activePid === p.pid ? "var(--bg-selected)" : undefined,
                   }}
                 >
                   <td>{p.pid}</td>
                   <td>{p.name}</td>
                   <td>{(p.rssKb / 1024).toFixed(1)} MB</td>
-                  <td style={{ color: "#94a3b8" }}>{p.cmdline}</td>
+                  <td style={{ color: "var(--text-muted)" }}>{p.cmdline}</td>
                 </tr>
               ))}
             </tbody>
@@ -188,9 +189,9 @@ export function MemoryInspector({
           </table>
         </div>
 
-        <div className="scroll-area" style={{ background: "#020617" }}>
+        <div className="scroll-area" style={{ background: "var(--bg-input)" }}>
           {scanMatches !== null && (
-            <div style={{ borderBottom: "1px solid #1e293b", paddingBottom: 8 }}>
+            <div style={{ borderBottom: "1px solid var(--border)", paddingBottom: 8 }}>
               <div className="panel-header">
                 <span>Global RAM Scan Matches ({scanMatches.length})</span>
                 <button
@@ -202,7 +203,7 @@ export function MemoryInspector({
                 </button>
               </div>
               {scanMatches.length === 0 ? (
-                <div style={{ padding: "8px 12px", fontSize: 12, color: "#64748b" }}>
+                <div style={{ padding: "8px 12px", fontSize: 12, color: "var(--text-dim)" }}>
                   No matching secrets or strings found across writable mappings.
                 </div>
               ) : (
@@ -220,7 +221,7 @@ export function MemoryInspector({
                         <td style={{ fontSize: 11 }}>
                           <code>{m.addressRange}</code>
                         </td>
-                        <td style={{ fontSize: 11, color: "#fcd34d", wordBreak: "break-all" }}>
+                        <td style={{ fontSize: 11, color: "var(--warn-fg)", wordBreak: "break-all" }}>
                           {m.preview}
                         </td>
                         <td>
@@ -248,23 +249,23 @@ export function MemoryInspector({
           </div>
           {inspection ? (
             <div style={{ padding: 12 }}>
-              <div style={{ fontSize: 11, fontWeight: 700, color: "#94a3b8", marginBottom: 4 }}>
+              <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-muted)", marginBottom: 4 }}>
                 Extracted Strings ({inspection.strings.length})
               </div>
-              <pre className="mono-box" style={{ background: "#0f172a", borderRadius: 6, marginBottom: 12 }}>
+              <pre className="mono-box" style={{ background: "var(--bg-surface)", border: "1px solid var(--border)", borderRadius: 6, marginBottom: 12 }}>
                 {inspection.strings.length > 0
                   ? inspection.strings.join("\n")
                   : "(no matching printable strings in sampled window)"}
               </pre>
-              <div style={{ fontSize: 11, fontWeight: 700, color: "#94a3b8", marginBottom: 4 }}>
+              <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-muted)", marginBottom: 4 }}>
                 Hex + ASCII Dump
               </div>
-              <pre className="mono-box" style={{ background: "#0f172a", borderRadius: 6 }}>
+              <pre className="mono-box" style={{ background: "var(--bg-surface)", border: "1px solid var(--border)", borderRadius: 6 }}>
                 {inspection.hexDump}
               </pre>
             </div>
           ) : (
-            <div style={{ padding: 16, fontSize: 12, color: "#64748b" }}>
+            <div style={{ padding: 16, fontSize: 12, color: "var(--text-dim)" }}>
               Click <b>Inspect</b> on any region or click <b>Find Secrets</b> / <b>Scan All Heap</b> above to search live process memory.
             </div>
           )}

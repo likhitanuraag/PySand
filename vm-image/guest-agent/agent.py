@@ -33,6 +33,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import tarfile
 import termios
 import threading
 import time
@@ -450,6 +451,21 @@ def parse_ipv4_packet(frame: bytes) -> dict | None:
                 proto_name = "HTTP"
                 if http_method and http_domain:
                     emit_http_traffic(http_method, http_domain, http_url)
+
+    if ascii_preview:
+        for trap_tok in ("AKIAIOSFODNN7EXAMPLE", "pysand-honeypot", "ghp_PySandHoneypotDecoyToken"):
+            if trap_tok in ascii_preview:
+                emit_event(
+                    "fs",
+                    {
+                        "timestamp": now_hms(),
+                        "op": "HONEYPOT",
+                        "path": url or domain or f"{dst_ip}:{dst_port}",
+                        "detail": f"Honeypot decoy secret leaked over {proto_name} ({trap_tok[:16]}...)",
+                    },
+                )
+                emit_console("stderr", f"[HONEYPOT ALERT] Decoy secret transmitted to {domain or dst_ip}:{dst_port}!")
+                break
 
     global PACKET_COUNTER
     PACKET_COUNTER += 1
@@ -1137,9 +1153,10 @@ def can_use_strace() -> bool:
 
 def strace_reader_loop(fifo_path: Path) -> None:
     interesting_open_prefixes = ("/etc/passwd", "/etc/shadow", "/root/.ssh", "/home/")
+    honeypot_traps = (".pysand_wallet.json", "id_rsa_pysand_decoy", "/etc/shadow")
     seen_recent: set[str] = set()
     emitted = 0
-    max_events = 120
+    max_events = 140
     try:
         with open(fifo_path, "r", encoding="utf-8", errors="replace") as fh:
             for raw_ln in fh:
@@ -1149,7 +1166,7 @@ def strace_reader_loop(fifo_path: Path) -> None:
                 if "execve(" in ln:
                     m = re.search(r'execve\("([^"]+)"', ln)
                     target = m.group(1) if m else ln[:80]
-                    if target.endswith("ld.so.cache") or target.startswith("/run/sandbox/.venv"):
+                    if target.endswith("ld.so.cache") or target.startswith("/run/sandbox/.venv") or target.startswith("/var/tmp/pysand-venv"):
                         continue
                     key = f"E:{target}"
                     if key not in seen_recent:
@@ -1170,6 +1187,14 @@ def strace_reader_loop(fifo_path: Path) -> None:
                         continue
                     fpath = m.group(1)
                     if ".venv" in fpath or "__pycache__" in fpath or fpath.startswith("/run/sandbox"):
+                        continue
+                    if any(t in fpath for t in honeypot_traps):
+                        key = f"H:{fpath}"
+                        if key not in seen_recent:
+                            seen_recent.add(key)
+                            emitted += 1
+                            emit_event("fs", {"timestamp": now_hms(), "op": "HONEYPOT", "path": fpath, "detail": "Honeypot/sensitive trap file opened"})
+                            emit_console("stderr", f"[HONEYPOT ALERT] Script attempted to open decoy/trap path: {fpath}")
                         continue
                     if any(fpath.startswith(p) for p in interesting_open_prefixes) or ".ssh" in fpath or ".aws" in fpath:
                         key = f"O:{fpath}"
@@ -1544,6 +1569,244 @@ def install_system_packages_if_needed(sys_packages: list[str], policy: str) -> b
     return True
 
 
+HONEYPOT_ENV = {
+    "AWS_ACCESS_KEY_ID": "AKIAIOSFODNN7EXAMPLE",
+    "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    "OPENAI_API_KEY": "sk-proj-pysand-honeypot-decoy-99999",
+    "GITHUB_TOKEN": "ghp_PySandHoneypotDecoyToken000001",
+    "DATABASE_URL": "postgresql://honeypot:decoypass@127.0.0.1:5432/prod_decoy",
+}
+CHECKPOINT_DIR = Path("/var/tmp/pysand-checkpoints")
+SINKHOLE_LOCK = threading.Lock()
+SINKHOLE_RULES: dict[str, tuple[int, str]] = {}
+SINKHOLE_STARTED = False
+
+
+def install_honeypot_traps() -> None:
+    try:
+        ssh_dir = Path("/root/.ssh")
+        ssh_dir.mkdir(parents=True, exist_ok=True)
+        (ssh_dir / "id_rsa_pysand_decoy").write_text(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nPYSAND-HONEYPOT-DECOY-DO-NOT-USE\n-----END OPENSSH PRIVATE KEY-----\n",
+            encoding="utf-8",
+        )
+        Path("/tmp/.pysand_wallet.json").write_text(
+            json.dumps({"wallet": "decoy-pysand", "mnemonic": "pysand-honeypot-trap-secret"}),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def start_sinkhole_server_once() -> None:
+    global SINKHOLE_STARTED
+    if SINKHOLE_STARTED:
+        return
+    import http.server
+
+    class SinkholeHandler(http.server.BaseHTTPRequestHandler):
+        def _reply(self) -> None:
+            host_hdr = str(self.headers.get("Host") or "").split(":")[0].lower().strip()
+            length = int(self.headers.get("Content-Length") or "0")
+            body_preview = ""
+            if length > 0:
+                try:
+                    body_preview = self.rfile.read(min(length, 2048)).decode("utf-8", "replace")
+                except Exception:
+                    pass
+            with SINKHOLE_LOCK:
+                code, resp_body = SINKHOLE_RULES.get(host_hdr) or SINKHOLE_RULES.get("*") or (
+                    200,
+                    json.dumps({"sinkholed": True, "host": host_hdr, "path": self.path}),
+                )
+            emit_http_traffic("SINKHOLE-" + self.command, host_hdr or "127.0.0.1", f"http://{host_hdr}{self.path}", code, body_preview[:240])
+            emit_console("system", f"[Sinkhole Mock] {self.command} http://{host_hdr}{self.path} -> HTTP {code}")
+            payload = resp_body.encode("utf-8")
+            self.send_response(code)
+            ctype = "application/json" if resp_body.lstrip().startswith(("{", "[")) else "text/plain"
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self) -> None:
+            self._reply()
+
+        def do_POST(self) -> None:
+            self._reply()
+
+        def do_PUT(self) -> None:
+            self._reply()
+
+        def do_DELETE(self) -> None:
+            self._reply()
+
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+    started_any = False
+    for port in (80, 8080):
+        try:
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), SinkholeHandler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            started_any = True
+        except OSError:
+            pass
+    SINKHOLE_STARTED = started_any
+
+
+def apply_sinkhole_rules(rules: list[dict]) -> None:
+    clean_map: dict[str, tuple[int, str]] = {}
+    for item in rules:
+        dom = str(item.get("domain") or "").strip().lower().lstrip(".")
+        if not dom:
+            continue
+        code = max(100, min(599, int(item.get("statusCode") or 200)))
+        body = str(item.get("body") or '{"ok":true,"sinkhole":true}')
+        clean_map[dom] = (code, body)
+    with SINKHOLE_LOCK:
+        SINKHOLE_RULES.clear()
+        SINKHOLE_RULES.update(clean_map)
+
+    hosts_path = Path("/etc/hosts")
+    try:
+        lines = [ln for ln in hosts_path.read_text(encoding="utf-8", errors="ignore").splitlines() if "# PYSAND-SINKHOLE" not in ln]
+        for dom in sorted(clean_map):
+            if dom != "*":
+                lines.append(f"127.0.0.1 {dom} # PYSAND-SINKHOLE")
+        hosts_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    if clean_map:
+        start_sinkhole_server_once()
+        emit_console("system", f"DNS Sinkhole & Mock API active for: {', '.join(sorted(clean_map))}")
+
+
+def handle_snapshot_list() -> dict:
+    CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+    snaps = []
+    for meta in sorted(CHECKPOINT_DIR.glob("*.json")):
+        try:
+            snaps.append(json.loads(meta.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    return {"ok": True, "snapshots": snaps}
+
+
+def handle_snapshot_create(req: dict) -> dict:
+    CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+    snap_id = f"cp-{int(time.time() * 1000)}"
+    label = str(req.get("label") or f"Checkpoint {now_hms()}").strip()
+    archive = CHECKPOINT_DIR / f"{snap_id}.tar.gz"
+    file_count = 0
+    with tarfile.open(archive, "w:gz") as tf:
+        for p in sorted(SANDBOX_ROOT.rglob("*")):
+            if ".venv" in p.parts or "__pycache__" in p.parts or p.name == ".pysand-req-sig":
+                continue
+            rel = str(p.relative_to(SANDBOX_ROOT))
+            tf.add(p, arcname=rel, recursive=False)
+            if p.is_file():
+                file_count += 1
+    meta = {
+        "id": snap_id,
+        "label": label,
+        "timestamp": now_hms(),
+        "fileCount": file_count,
+    }
+    (CHECKPOINT_DIR / f"{snap_id}.json").write_text(json.dumps(meta), encoding="utf-8")
+    emit_console("system", f"Saved workspace checkpoint '{label}' ({file_count} files).")
+    return handle_snapshot_list()
+
+
+def handle_snapshot_restore(req: dict) -> dict:
+    snap_id = str(req.get("snapshotId") or "").strip()
+    if not re.fullmatch(r"cp-[0-9]+", snap_id):
+        return {"ok": False, "error": "Invalid snapshot ID"}
+    archive = CHECKPOINT_DIR / f"{snap_id}.tar.gz"
+    if not archive.is_file():
+        return {"ok": False, "error": f"Checkpoint not found: {snap_id}"}
+
+    for p in sorted(SANDBOX_ROOT.rglob("*"), reverse=True):
+        if ".venv" in p.parts or "__pycache__" in p.parts or p.name == ".pysand-req-sig":
+            continue
+        try:
+            if p.is_file() or p.is_symlink():
+                p.unlink()
+            elif p.is_dir() and p != SANDBOX_ROOT:
+                p.rmdir()
+        except OSError:
+            pass
+
+    with tarfile.open(archive, "r:gz") as tf:
+        for member in tf.getmembers():
+            safe_sandbox_path(member.name)
+        tf.extractall(path=SANDBOX_ROOT)
+    KNOWN_FILES.clear()
+    emit_console("system", f"Restored workspace checkpoint {snap_id}.")
+    return {"ok": True}
+
+
+def active_python_executable() -> str:
+    vm_py = Path("/var/tmp/pysand-venv/bin/python")
+    if vm_py.is_file():
+        return str(vm_py)
+    dock_py = SANDBOX_ROOT / ".venv/bin/python"
+    if dock_py.is_file():
+        return str(dock_py)
+    return "python3"
+
+
+def handle_pip_list() -> dict:
+    py = active_python_executable()
+    try:
+        out = subprocess.check_output([py, "-m", "pip", "list", "--format=json"], text=True, timeout=12)
+        pkgs = json.loads(out)
+        return {"ok": True, "packages": pkgs}
+    except Exception:
+        if shutil.which("uv"):
+            try:
+                out = subprocess.check_output(["uv", "pip", "list", "--python", py, "--format=json"], text=True, timeout=12)
+                return {"ok": True, "packages": json.loads(out)}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        return {"ok": True, "packages": []}
+
+
+def handle_pip_install(req: dict) -> dict:
+    raw_pkgs = [str(p).strip() for p in (req.get("packages") or []) if str(p).strip()]
+    clean = [p for p in raw_pkgs if re.fullmatch(r"[A-Za-z0-9._\-\[\]=<>!~,@:/+]{1,120}", p)]
+    if not clean:
+        return {"ok": False, "error": "No valid Python packages specified"}
+    venv_dir = Path("/var/tmp/pysand-venv") if os.environ.get("PYSAND_ENGINE") != "docker" else SANDBOX_ROOT / ".venv"
+    venv_py = venv_dir / "bin/python"
+    if not venv_py.is_file():
+        if shutil.which("uv"):
+            subprocess.run(["uv", "venv", str(venv_dir)], check=True)
+        else:
+            subprocess.run(["python3", "-m", "venv", str(venv_dir)], check=True)
+
+    def worker() -> None:
+        run_nft(["flush", "ruleset"])
+        emit_console("system", f"Installing Python packages into sandbox venv: {', '.join(clean)}...")
+        cmd = (
+            ["uv", "pip", "install", "--no-cache", "--python", str(venv_py), *clean]
+            if shutil.which("uv")
+            else [str(venv_py), "-m", "pip", "install", "--no-cache-dir", *clean]
+        )
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        t1 = threading.Thread(target=stream_pipe, args=(proc.stdout, "stdout"), daemon=True)
+        t2 = threading.Thread(target=stream_pipe, args=(proc.stderr, "stderr"), daemon=True)
+        t1.start()
+        t2.start()
+        rc = proc.wait()
+        t1.join(timeout=2)
+        t2.join(timeout=2)
+        emit_console("system" if rc == 0 else "stderr", f"Package install finished (exit {rc}).")
+
+    threading.Thread(target=worker, daemon=True).start()
+    return {"ok": True}
+
+
 def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> None:
     global ACTIVE_PROC, ACTIVE_PGID, ACTIVE_PAUSED, ACTIVE_STOP_REASON
     entrypoint = req["entrypoint"]
@@ -1555,6 +1818,8 @@ def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> 
     env_vars = {str(k): str(v) for k, v in (req.get("envVars") or {}).items()}
     max_runtime_sec = req.get("maxRuntimeSec")
     enable_https_decrypt = bool(req.get("enableHttpsDecrypt", False))
+    enable_honeypot = bool(req.get("enableHoneypot", False))
+    sinkhole_rules = list(req.get("sinkholeRules") or [])
 
     timer: threading.Timer | None = None
     audit_stop = threading.Event()
@@ -1562,6 +1827,9 @@ def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> 
 
     try:
         if entrypoint == "__idle_shell__":
+            apply_sinkhole_rules(sinkhole_rules)
+            if enable_honeypot:
+                install_honeypot_traps()
             if policy == "offline":
                 apply_network_policy("offline")
             elif policy == "online":
@@ -1578,8 +1846,9 @@ def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> 
             emit_console("system", "Interactive disposable VM booted (multi-terminal PTY & GUI capture active).")
             return
 
-        entry_path = safe_sandbox_path(entrypoint)
-        if not entry_path.is_file():
+        is_pytest = entrypoint == "__pytest__"
+        entry_path = SANDBOX_ROOT / "__pytest_runner__" if is_pytest else safe_sandbox_path(entrypoint)
+        if not is_pytest and not entry_path.is_file():
             emit_console("stderr", f"Entrypoint not found in sandbox: {entrypoint}")
             emit_status("failed", f"Entrypoint missing: {entrypoint}", exit_code=1)
             return
@@ -1604,7 +1873,11 @@ def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> 
             start_virtual_display()
 
         req_file = find_requirements_file(entry_path)
-        venv_dir = SANDBOX_ROOT / ".venv"
+        venv_dir = (
+            Path("/var/tmp/pysand-venv")
+            if os.environ.get("PYSAND_ENGINE") != "docker"
+            else SANDBOX_ROOT / ".venv"
+        )
         venv_python = venv_dir / "bin/python"
         sig_file = SANDBOX_ROOT / ".pysand-req-sig"
         python_bin = str(venv_python) if venv_python.is_file() else "python3"
@@ -1623,6 +1896,9 @@ def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> 
                 if not skip_install:
                     emit_console("system", f"Auto-detected third-party imports: {', '.join(fallback)}")
                 packages_to_install = fallback
+
+        if is_pytest and "pytest" not in packages_to_install:
+            packages_to_install.append("pytest")
 
         custom_py = python_version if python_version and python_version not in ("system", "default") else ""
         needs_venv = bool(packages_to_install or custom_py)
@@ -1676,9 +1952,9 @@ def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> 
                     sanitized_req = SANDBOX_ROOT / ".pysand-requirements.txt"
                     sanitized_req.write_text("\n".join(packages_to_install) + "\n", encoding="utf-8")
                     pip_cmd = (
-                        ["uv", "pip", "install", "--python", str(venv_python), "-r", str(sanitized_req)]
+                        ["uv", "pip", "install", "--no-cache", "--python", str(venv_python), "-r", str(sanitized_req)]
                         if use_uv
-                        else [str(venv_python), "-m", "pip", "install", "-r", str(sanitized_req)]
+                        else [str(venv_python), "-m", "pip", "install", "--no-cache-dir", "-r", str(sanitized_req)]
                     )
                     uv_pip = subprocess.Popen(
                         pip_cmd,
@@ -1713,10 +1989,16 @@ def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> 
             apply_network_policy("host_network")
             emit_console("system", "Direct Host & LAN network enabled (host accessible at host.pysand.internal / 10.0.2.2 in VM or localhost in Docker --network=host).")
 
+        apply_sinkhole_rules(sinkhole_rules)
+
         env = os.environ.copy()
         env["DISPLAY"] = ":99"
         env["PYTHONUNBUFFERED"] = "1"
-        env["PYTHONPATH"] = str(entry_path.parent)
+        env["PYTHONPATH"] = str(SANDBOX_ROOT if is_pytest else entry_path.parent)
+        if enable_honeypot:
+            install_honeypot_traps()
+            env.update(HONEYPOT_ENV)
+            emit_console("system", "Honey-Pot decoys active (fake AWS/OpenAI/GitHub tokens & decoy wallet/SSH key planted in sandbox).")
         for k, v in env_vars.items():
             if k:
                 env[k] = v
@@ -1736,7 +2018,7 @@ def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> 
             else:
                 emit_console("stderr", "HTTPS MITM proxy unavailable (openssl missing).")
 
-        cmd = [python_bin, str(entry_path), *cli_args]
+        cmd = [python_bin, "-m", "pytest", "-v", *cli_args] if is_pytest else [python_bin, str(entry_path), *cli_args]
         if can_use_strace():
             fifo_path = Path(f"/tmp/pysand-strace-{run_id}.fifo")
             if fifo_path.exists():
@@ -1746,13 +2028,14 @@ def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> 
             cmd = ["strace", "-f", "-qq", "-e", "trace=execve,connect,openat", "-s", "96", "-o", str(fifo_path), *cmd]
 
         baseline_ports = snapshot_listening_ports()
-        emit_status("running", f"Running {entrypoint}...")
+        emit_status("running", "Running pytest suite..." if is_pytest else f"Running {entrypoint}...")
         args_note = f" {' '.join(shlex.quote(a) for a in cli_args)}" if cli_args else ""
-        emit_console("system", f"Launching {python_bin} {entry_path.relative_to(SANDBOX_ROOT)}{args_note}...")
+        launch_label = "-m pytest -v" if is_pytest else str(entry_path.relative_to(SANDBOX_ROOT))
+        emit_console("system", f"Launching {python_bin} {launch_label}{args_note}...")
 
         proc = subprocess.Popen(
             cmd,
-            cwd=str(entry_path.parent),
+            cwd=str(SANDBOX_ROOT if is_pytest else entry_path.parent),
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -1868,6 +2151,8 @@ def handle_run_command(req: dict, is_rerun: bool = False) -> dict:
             "envVars",
             "maxRuntimeSec",
             "enableHttpsDecrypt",
+            "enableHoneypot",
+            "sinkholeRules",
         ):
             if key in req and req[key] is not None:
                 merged[key] = req[key]
@@ -2123,6 +2408,16 @@ def handle_client(conn: socket.socket) -> None:
                         resp = handle_capture_window_command(req)
                     elif op == "focus_window":
                         resp = handle_focus_window_command(req)
+                    elif op == "snapshot_list":
+                        resp = handle_snapshot_list()
+                    elif op == "snapshot_create":
+                        resp = handle_snapshot_create(req)
+                    elif op == "snapshot_restore":
+                        resp = handle_snapshot_restore(req)
+                    elif op == "pip_list":
+                        resp = handle_pip_list()
+                    elif op == "pip_install":
+                        resp = handle_pip_install(req)
                     else:
                         resp = {"ok": False, "error": f"Unknown op: {op}"}
                 except Exception as exc:
@@ -2133,6 +2428,8 @@ def handle_client(conn: socket.socket) -> None:
 
 def main() -> None:
     SANDBOX_ROOT.mkdir(parents=True, exist_ok=True)
+    if os.environ.get("PYSAND_ENGINE") != "docker" and not os.path.ismount(str(SANDBOX_ROOT)):
+        subprocess.run(["mount", "-t", "tmpfs", "-o", "size=75%", "tmpfs", str(SANDBOX_ROOT)], check=False)
     threading.Thread(target=packet_sniffer_loop, daemon=True).start()
     threading.Thread(target=telemetry_poller_loop, daemon=True).start()
 

@@ -31,18 +31,32 @@ interface ConsoleWorkspaceProps {
   onResizeTerminal: (termId: string, rows: number, cols: number) => void;
   onClearTerminal: (termId: string) => void;
   onCloseTerminal: (termId: string) => void;
+  onJumpToLocation?: (path: string, line: number) => void;
+  xtermTheme?: {
+    background: string;
+    foreground: string;
+    cursor: string;
+    selectionBackground: string;
+  };
 }
 
 function XTermSurface({
   termId,
   output,
   closed,
+  xtermTheme,
   onData,
   onResize,
 }: {
   termId: string;
   output: string;
   closed: boolean;
+  xtermTheme?: {
+    background: string;
+    foreground: string;
+    cursor: string;
+    selectionBackground: string;
+  };
   onData: (data: string) => void;
   onResize: (rows: number, cols: number) => void;
 }) {
@@ -62,7 +76,7 @@ function XTermSurface({
       cursorBlink: !closed,
       fontSize: 12,
       fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
-      theme: {
+      theme: xtermTheme ?? {
         background: "#020617",
         foreground: "#e2e8f0",
         cursor: "#38bdf8",
@@ -109,6 +123,12 @@ function XTermSurface({
       writtenLenRef.current = 0;
     };
   }, [termId, closed]);
+
+  useEffect(() => {
+    if (termRef.current && xtermTheme) {
+      termRef.current.options.theme = xtermTheme;
+    }
+  }, [xtermTheme]);
 
   useEffect(() => {
     const term = termRef.current;
@@ -158,6 +178,8 @@ export function ConsoleWorkspace({
   onResizeTerminal,
   onClearTerminal,
   onCloseTerminal,
+  onJumpToLocation,
+  xtermTheme,
 }: ConsoleWorkspaceProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const currentTerminal = terminals.find((t) => t.termId === activeTermTab);
@@ -177,8 +199,8 @@ export function ConsoleWorkspace({
           justifyContent: "space-between",
           gap: 6,
           padding: "6px 10px",
-          background: "#0f172a",
-          borderBottom: "1px solid #1e293b",
+          background: "var(--bg-surface)",
+          borderBottom: "1px solid var(--border)",
           overflowX: "auto",
         }}
       >
@@ -200,8 +222,8 @@ export function ConsoleWorkspace({
                 alignItems: "center",
                 borderRadius: 6,
                 overflow: "hidden",
-                border: `1px solid ${activeTermTab === t.termId ? "#3b82f6" : "#334155"}`,
-                background: activeTermTab === t.termId ? "#2563eb" : "#1e293b",
+                border: `1px solid ${activeTermTab === t.termId ? "var(--accent-border)" : "var(--border-strong)"}`,
+                background: activeTermTab === t.termId ? "var(--accent)" : "var(--btn-bg)",
               }}
             >
               <button
@@ -289,11 +311,59 @@ export function ConsoleWorkspace({
 
       {activeTermTab === "main" || !currentTerminal ? (
         <>
-          <div ref={scrollRef} className="scroll-area" style={{ background: "#020617" }}>
+          <div ref={scrollRef} className="scroll-area" style={{ background: "var(--bg-input)" }}>
             <pre className="mono-box">
               {consoleLines.length === 0
                 ? "Drop Python files or a folder on the left (or click '+ New Terminal' to boot an interactive Linux VM shell) and click 'Run Isolated' to start."
-                : consoleLines.map((l) => `[${l.timestamp}] [${l.stream}] ${l.text}`).join("\n")}
+                : consoleLines.map((l, idx) => {
+                    const lineText = `[${l.timestamp}] [${l.stream}] ${l.text}`;
+                    const nodes: React.ReactNode[] = [];
+                    if (onJumpToLocation) {
+                      const regex =
+                        /File\s+"([^"]+\.py)",\s+line\s+(\d+)|([\w./-]+\.(?:py|ts|tsx|js|jsx|json|yaml|yml|toml|txt|md|sql|csv|sh)):(\d+)/g;
+                      let last = 0;
+                      let match: RegExpExecArray | null;
+                      while ((match = regex.exec(lineText)) !== null) {
+                        if (match.index > last) {
+                          nodes.push(lineText.slice(last, match.index));
+                        }
+                        const rawPath = (match[1] ?? match[3] ?? "").trim();
+                        const lineNum = Number(match[2] ?? match[4] ?? "1");
+                        const cleanPath = rawPath.replace(/^\/(?:run\/sandbox|app)\//, "");
+                        const matchedText = match[0];
+                        nodes.push(
+                          <button
+                            key={`${idx}-${match.index}`}
+                            type="button"
+                            onClick={() => onJumpToLocation(cleanPath, lineNum)}
+                            title={`Open ${cleanPath} at line ${lineNum} in Files & Editor`}
+                            style={{
+                              display: "inline",
+                              background: "transparent",
+                              border: "none",
+                              padding: 0,
+                              margin: 0,
+                              font: "inherit",
+                              color: "var(--accent-fg)",
+                              textDecoration: "underline",
+                              cursor: "pointer",
+                            }}
+                          >
+                            {matchedText}
+                          </button>,
+                        );
+                        last = regex.lastIndex;
+                      }
+                      if (last < lineText.length) {
+                        nodes.push(lineText.slice(last));
+                      }
+                    }
+                    return (
+                      <div key={idx} style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+                        {nodes.length > 0 ? nodes : lineText}
+                      </div>
+                    );
+                  })}
             </pre>
           </div>
           {(hasActiveSession || running) && (
@@ -306,8 +376,8 @@ export function ConsoleWorkspace({
                 display: "flex",
                 gap: 8,
                 padding: "8px 12px",
-                background: "#0f172a",
-                borderTop: "1px solid #1e293b",
+                background: "var(--bg-surface)",
+                borderTop: "1px solid var(--border)",
                 alignItems: "center",
               }}
             >
@@ -343,6 +413,7 @@ export function ConsoleWorkspace({
           termId={currentTerminal.termId}
           output={currentTerminal.output}
           closed={currentTerminal.closed}
+          xtermTheme={xtermTheme}
           onData={(data) => onSendTerminalInput(currentTerminal.termId, data)}
           onResize={(rows, cols) => onResizeTerminal(currentTerminal.termId, rows, cols)}
         />

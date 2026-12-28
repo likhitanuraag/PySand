@@ -12,16 +12,21 @@ use crate::{
         docker_session::{DockerSandboxSession, wipe_all_docker_artifacts},
         vm_session::VmSandboxSession,
     },
+    host_hardware_bridge::{HostHardwareBridgeController, HostHardwareBridgeStatus},
     host_wifi_bridge::{HostWifiBridgeController, HostWifiBridgeStatus},
     inspector::{analyze_project, collect_staged_files, staged_entries_preview},
     models::{
-        CapturedWindowEndpoint, ComputeMetrics, ConsoleLine, EngineMode, FileContentPreview,
-        MemoryInspectResult, MemoryScanMatch, MemorySnapshot, NetworkPolicy, PacketEvent,
-        PreflightWithFiles, PushFilesRequest, RerunSandboxRequest, ResolvedEngine,
-        SandboxFileEntry, SessionStatus, StagedUploadFile, StartSandboxRequest, SystemCapabilities,
-        TermInfo, VmReadiness,
+        ArchiveEntryInfo, CapturedWindowEndpoint, ComputeMetrics, ConsoleLine, EngineMode,
+        FileContentPreview, MemoryInspectResult, MemoryScanMatch, MemorySnapshot, NetworkPolicy,
+        PacketEvent, PipPackageInfo, PreflightWithFiles, ProjectSearchMatch, PushFilesRequest,
+        RerunSandboxRequest, ResolvedEngine, SandboxFileEntry, SandboxSnapshotInfo, SessionStatus,
+        SqliteInspectResponse, StagedUploadFile, StartSandboxRequest, SystemCapabilities, TermInfo,
+        VmReadiness,
     },
-    monitor::{build_file_preview, export_packets_as_pcap, write_stored_zip},
+    monitor::{
+        build_file_preview, export_packets_as_pcap, inspect_sqlite_bytes, inspect_zip_bytes,
+        write_stored_zip,
+    },
     vm_driver::bootstrap,
 };
 
@@ -50,6 +55,7 @@ pub struct SandboxState {
     pub status: Mutex<SessionStatus>,
     pub wipe_notify: Arc<Notify>,
     pub wifi_bridge: Arc<Mutex<HostWifiBridgeController>>,
+    pub hw_bridge: Arc<Mutex<HostHardwareBridgeController>>,
 }
 
 impl Default for SandboxState {
@@ -60,6 +66,7 @@ impl Default for SandboxState {
             status: Mutex::new(SessionStatus::default()),
             wipe_notify: Arc::new(Notify::new()),
             wifi_bridge: Arc::new(Mutex::new(HostWifiBridgeController::default())),
+            hw_bridge: Arc::new(Mutex::new(HostHardwareBridgeController::default())),
         }
     }
 }
@@ -134,6 +141,8 @@ pub async fn start_sandbox(
         env_vars: request.env_vars,
         max_runtime_sec: request.max_runtime_sec,
         enable_https_decrypt: request.enable_https_decrypt,
+        enable_honeypot: request.enable_honeypot,
+        sinkhole_rules: request.sinkhole_rules,
     };
     let exec_result = tokio::select! {
         res = session.start_execution(
@@ -208,6 +217,21 @@ pub async fn preview_sandbox_file(
         .ok_or_else(|| "No active sandbox session".to_string())?;
     let bytes = session.read_file(&path).await?;
     Ok(build_file_preview(&path, &bytes))
+}
+
+#[tauri::command]
+pub async fn preview_staged_file(
+    paths: Vec<String>,
+    uploaded_files: Vec<StagedUploadFile>,
+    path: String,
+) -> Result<FileContentPreview, String> {
+    let clean_target = path.trim_start_matches('/').replace('\\', "/");
+    let files = collect_staged_files(&paths, &uploaded_files)?;
+    let (_, bytes) = files
+        .into_iter()
+        .find(|(rel, _)| rel == &clean_target)
+        .ok_or_else(|| format!("Staged file not found: {clean_target}"))?;
+    Ok(build_file_preview(&clean_target, &bytes))
 }
 
 #[tauri::command]
@@ -301,6 +325,8 @@ pub async fn rerun_sandbox(
         env_vars: request.env_vars,
         max_runtime_sec: request.max_runtime_sec,
         enable_https_decrypt: request.enable_https_decrypt,
+        enable_honeypot: request.enable_honeypot,
+        sinkhole_rules: request.sinkhole_rules,
     };
     let (web_ui_port, vnc_ws_port) = session
         .rerun_execution(&request.entrypoint, request.network_policy, options)
@@ -475,6 +501,7 @@ pub async fn set_live_network_policy(
     }
     if network_policy != NetworkPolicy::HostNetwork {
         state.wifi_bridge.lock().await.stop();
+        state.hw_bridge.lock().await.stop();
     }
     let mut status = state.status.lock().await.clone();
     status.network_policy = network_policy;
@@ -523,6 +550,23 @@ pub async fn write_sandbox_file(
         .as_ref()
         .ok_or_else(|| "No active sandbox session".to_string())?;
     session.write_file(&path, content.into_bytes()).await?;
+    session.list_files().await
+}
+
+#[tauri::command]
+pub async fn write_sandbox_file_b64(
+    state: State<'_, SandboxState>,
+    path: String,
+    content_b64: String,
+) -> Result<Vec<SandboxFileEntry>, String> {
+    let bytes = BASE64
+        .decode(content_b64.as_bytes())
+        .map_err(|e| format!("Invalid base64 file content: {e}"))?;
+    let guard = state.session.read().await;
+    let session = guard
+        .as_ref()
+        .ok_or_else(|| "No active sandbox session".to_string())?;
+    session.write_file(&path, bytes).await?;
     session.list_files().await
 }
 
@@ -590,12 +634,198 @@ pub async fn set_host_wifi_bridge(
 }
 
 #[tauri::command]
+pub async fn get_host_hardware_bridge_status(
+    state: State<'_, SandboxState>,
+) -> Result<HostHardwareBridgeStatus, String> {
+    Ok(state.hw_bridge.lock().await.status())
+}
+
+#[tauri::command]
+pub async fn set_host_hardware_bridge(
+    app: AppHandle,
+    state: State<'_, SandboxState>,
+    enabled: bool,
+) -> Result<HostHardwareBridgeStatus, String> {
+    let st = {
+        let mut ctrl = state.hw_bridge.lock().await;
+        if enabled {
+            ctrl.start().await?
+        } else {
+            ctrl.stop()
+        }
+    };
+    let _ = app.emit(
+        "sandbox://console",
+        ConsoleLine {
+            timestamp: Utc::now().format("%H:%M:%S").to_string(),
+            stream: "system".to_string(),
+            text: st.note.clone(),
+        },
+    );
+    Ok(st)
+}
+
+#[tauri::command]
+pub async fn list_sandbox_snapshots(
+    state: State<'_, SandboxState>,
+) -> Result<Vec<SandboxSnapshotInfo>, String> {
+    let guard = state.session.read().await;
+    let session = guard.as_ref().ok_or_else(|| "No active sandbox session".to_string())?;
+    session.snapshot_list().await
+}
+
+#[tauri::command]
+pub async fn create_sandbox_snapshot(
+    state: State<'_, SandboxState>,
+    label: Option<String>,
+) -> Result<Vec<SandboxSnapshotInfo>, String> {
+    let guard = state.session.read().await;
+    let session = guard.as_ref().ok_or_else(|| "No active sandbox session".to_string())?;
+    session.snapshot_create(label.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn restore_sandbox_snapshot(
+    state: State<'_, SandboxState>,
+    snapshot_id: String,
+) -> Result<Vec<SandboxFileEntry>, String> {
+    let guard = state.session.read().await;
+    let session = guard.as_ref().ok_or_else(|| "No active sandbox session".to_string())?;
+    session.snapshot_restore(&snapshot_id).await?;
+    session.list_files().await
+}
+
+#[tauri::command]
+pub async fn list_sandbox_pip_packages(
+    state: State<'_, SandboxState>,
+) -> Result<Vec<PipPackageInfo>, String> {
+    let guard = state.session.read().await;
+    let session = guard.as_ref().ok_or_else(|| "No active sandbox session".to_string())?;
+    session.pip_list().await
+}
+
+#[tauri::command]
+pub async fn install_sandbox_pip_packages(
+    state: State<'_, SandboxState>,
+    packages: Vec<String>,
+) -> Result<(), String> {
+    let guard = state.session.read().await;
+    let session = guard.as_ref().ok_or_else(|| "No active sandbox session".to_string())?;
+    session.pip_install(packages).await
+}
+
+async fn resolve_file_bytes_for_inspector(
+    state: &State<'_, SandboxState>,
+    path: &str,
+    paths: &[String],
+    uploaded_files: &[StagedUploadFile],
+) -> Result<Vec<u8>, String> {
+    {
+        let guard = state.session.read().await;
+        if let Some(session) = guard.as_ref()
+            && let Ok(bytes) = session.read_file(path).await
+        {
+            return Ok(bytes);
+        }
+    }
+    let clean_target = path.trim_start_matches('/').replace('\\', "/");
+    let files = collect_staged_files(paths, uploaded_files)?;
+    files
+        .into_iter()
+        .find(|(rel, _)| rel == &clean_target)
+        .map(|(_, b)| b)
+        .ok_or_else(|| format!("File not found for inspection: {clean_target}"))
+}
+
+#[tauri::command]
+pub async fn inspect_sqlite_file(
+    state: State<'_, SandboxState>,
+    path: String,
+    paths: Vec<String>,
+    uploaded_files: Vec<StagedUploadFile>,
+    sql: Option<String>,
+) -> Result<SqliteInspectResponse, String> {
+    let bytes = resolve_file_bytes_for_inspector(&state, &path, &paths, &uploaded_files).await?;
+    inspect_sqlite_bytes(&bytes, sql.as_deref())
+}
+
+#[tauri::command]
+pub async fn inspect_archive_file(
+    state: State<'_, SandboxState>,
+    path: String,
+    paths: Vec<String>,
+    uploaded_files: Vec<StagedUploadFile>,
+) -> Result<Vec<ArchiveEntryInfo>, String> {
+    let bytes = resolve_file_bytes_for_inspector(&state, &path, &paths, &uploaded_files).await?;
+    inspect_zip_bytes(&bytes)
+}
+
+#[tauri::command]
+pub async fn search_sandbox_project(
+    state: State<'_, SandboxState>,
+    query: String,
+    paths: Vec<String>,
+    uploaded_files: Vec<StagedUploadFile>,
+) -> Result<Vec<ProjectSearchMatch>, String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut file_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut loaded_from_session = false;
+    {
+        let guard = state.session.read().await;
+        if let Some(session) = guard.as_ref()
+            && let Ok(entries) = session.list_files().await
+        {
+            loaded_from_session = true;
+            for entry in entries {
+                if entry.is_dir || entry.size > 1024 * 1024 || entry.path.contains("__pycache__") {
+                    continue;
+                }
+                if let Ok(b) = session.read_file(&entry.path).await {
+                    file_blobs.push((entry.path, b));
+                }
+            }
+        }
+    }
+    if !loaded_from_session {
+        file_blobs = collect_staged_files(&paths, &uploaded_files)?;
+    }
+
+    let mut matches = Vec::new();
+    for (rel, bytes) in file_blobs {
+        if bytes.len() > 1024 * 1024 || bytes[..bytes.len().min(4096)].contains(&0) {
+            continue;
+        }
+        let Ok(txt) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        for (idx, line) in txt.lines().enumerate() {
+            if let Some(col_byte) = line.to_lowercase().find(&q) {
+                matches.push(ProjectSearchMatch {
+                    path: rel.clone(),
+                    line: idx + 1,
+                    column: col_byte + 1,
+                    text: line.chars().take(180).collect(),
+                });
+                if matches.len() >= 250 {
+                    return Ok(matches);
+                }
+            }
+        }
+    }
+    Ok(matches)
+}
+
+#[tauri::command]
 pub async fn stop_and_wipe_sandbox(
     app: AppHandle,
     state: State<'_, SandboxState>,
 ) -> Result<SessionStatus, String> {
     state.wipe_notify.notify_waiters();
     state.wifi_bridge.lock().await.stop();
+    state.hw_bridge.lock().await.stop();
     if let Ok(mut guard) = tokio::time::timeout(
         std::time::Duration::from_secs(7),
         state.session.write(),

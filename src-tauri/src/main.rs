@@ -3,6 +3,7 @@
 mod capabilities;
 mod commands;
 mod engine;
+mod host_hardware_bridge;
 mod host_wifi_bridge;
 mod inspector;
 mod models;
@@ -38,8 +39,10 @@ fn main() {
             commands::set_live_network_policy,
             commands::push_files_to_sandbox,
             commands::write_sandbox_file,
+            commands::write_sandbox_file_b64,
             commands::list_sandbox_files,
             commands::preview_sandbox_file,
+            commands::preview_staged_file,
             commands::pull_sandbox_file,
             commands::export_created_zip,
             commands::save_base64_file,
@@ -51,6 +54,16 @@ fn main() {
             commands::export_pcap,
             commands::get_host_wifi_bridge_status,
             commands::set_host_wifi_bridge,
+            commands::get_host_hardware_bridge_status,
+            commands::set_host_hardware_bridge,
+            commands::list_sandbox_snapshots,
+            commands::create_sandbox_snapshot,
+            commands::restore_sandbox_snapshot,
+            commands::list_sandbox_pip_packages,
+            commands::install_sandbox_pip_packages,
+            commands::inspect_sqlite_file,
+            commands::inspect_archive_file,
+            commands::search_sandbox_project,
             commands::stop_and_wipe_sandbox,
         ])
         .build(tauri::generate_context!())
@@ -61,6 +74,7 @@ fn main() {
                 state.wipe_notify.notify_waiters();
                 tauri::async_runtime::block_on(async {
                     state.wifi_bridge.lock().await.stop();
+                    state.hw_bridge.lock().await.stop();
                 });
                 if let Ok(mut guard) = tauri::async_runtime::block_on(async {
                     tokio::time::timeout(

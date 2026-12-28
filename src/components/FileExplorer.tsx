@@ -4,30 +4,29 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
-  Edit3,
   Eye,
+  FileCode2,
   FilePlus,
+  FileSpreadsheet,
   FileText,
   Folder,
   FolderOpen,
   FolderPlus,
-  GitCompare,
+  Image as ImageIcon,
   RefreshCw,
-  Save,
 } from "lucide-react";
-import type { FileContentPreview, SandboxFileEntry } from "../types";
+import type { SandboxFileEntry } from "../types";
 
 interface FileExplorerProps {
   files: SandboxFileEntry[];
   loadingFiles: boolean;
   selectedPath: string | null;
-  preview: FileContentPreview | null;
-  originalTexts: Record<string, string>;
+  dirtyPaths: Set<string>;
+  editedPaths: Set<string>;
   running: boolean;
   hasActiveSession: boolean;
   onRefresh: () => void;
   onInspectFile: (path: string) => void;
-  onSaveFileEdit: (path: string, content: string) => Promise<void>;
   onCreateFile: (path: string) => Promise<void>;
   onCreateFolder: (path: string) => Promise<void>;
   onPullFile: (path: string) => void;
@@ -96,39 +95,30 @@ function formatBytes(size: number): string {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function computeLineDiff(before: string, after: string): { kind: "same" | "del" | "add"; text: string }[] {
-  const a = before.split("\n");
-  const b = after.split("\n");
-  const out: { kind: "same" | "del" | "add"; text: string }[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < a.length || j < b.length) {
-    if (i < a.length && j < b.length && a[i] === b[j]) {
-      out.push({ kind: "same", text: a[i] });
-      i++;
-      j++;
-    } else if (j < b.length && (i >= a.length || !a.slice(i, i + 4).includes(b[j]))) {
-      out.push({ kind: "add", text: b[j] });
-      j++;
-    } else if (i < a.length) {
-      out.push({ kind: "del", text: a[i] });
-      i++;
-    }
+function FileTypeIcon({ name }: { name: string }) {
+  const lower = name.toLowerCase();
+  if (/\.(xlsx|xls|xlsm|ods|csv|tsv)$/.test(lower)) {
+    return <FileSpreadsheet size={13} color="#34d399" style={{ flexShrink: 0 }} />;
   }
-  return out;
+  if (/\.(png|jpg|jpeg|gif|webp|svg|bmp|ico)$/.test(lower)) {
+    return <ImageIcon size={13} color="#f472b6" style={{ flexShrink: 0 }} />;
+  }
+  if (/\.(py|rs|ts|tsx|js|jsx|json|yaml|yml|toml|html|css|sh|sql)$/.test(lower)) {
+    return <FileCode2 size={13} color="var(--accent-fg)" style={{ flexShrink: 0 }} />;
+  }
+  return <FileText size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />;
 }
 
 export function FileExplorer({
   files,
   loadingFiles,
   selectedPath,
-  preview,
-  originalTexts,
+  dirtyPaths,
+  editedPaths,
   running,
   hasActiveSession,
   onRefresh,
   onInspectFile,
-  onSaveFileEdit,
   onCreateFile,
   onCreateFolder,
   onPullFile,
@@ -136,16 +126,9 @@ export function FileExplorer({
 }: FileExplorerProps) {
   const tree = useMemo(() => buildTree(files), [files]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [viewMode, setViewMode] = useState<"view" | "edit" | "diff">("view");
-  const [draftText, setDraftText] = useState("");
-  const [saving, setSaving] = useState(false);
   const [creatingKind, setCreatingKind] = useState<"file" | "folder" | null>(null);
   const [newPathInput, setNewPathInput] = useState("");
-
-  useEffect(() => {
-    setViewMode("view");
-    setDraftText(preview?.textPreview ?? "");
-  }, [preview?.path, preview?.textPreview]);
+  const [creating, setCreating] = useState(false);
 
   useEffect(() => {
     setExpanded((prev) => {
@@ -165,7 +148,10 @@ export function FileExplorer({
 
   const fileCount = files.filter((f) => !f.isDir).length;
   const generatedCount = files.filter(
-    (f) => !f.isDir && !f.path.includes("__pycache__") && (f.origin === "generated" || f.origin === "created" || f.origin === "modified"),
+    (f) =>
+      !f.isDir &&
+      !f.path.includes("__pycache__") &&
+      (f.origin === "generated" || f.origin === "created" || f.origin === "modified" || editedPaths.has(f.path)),
   ).length;
 
   const folderCount = useMemo(() => {
@@ -183,21 +169,10 @@ export function FileExplorer({
     setExpanded((prev) => ({ ...prev, [path]: !(prev[path] ?? true) }));
   };
 
-  const handleSave = async () => {
-    if (!preview) return;
-    setSaving(true);
-    try {
-      await onSaveFileEdit(preview.path, draftText);
-      setViewMode("view");
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const handleCreateSubmit = async () => {
     const clean = newPathInput.trim().replace(/^\/+/, "");
     if (!clean) return;
-    setSaving(true);
+    setCreating(true);
     try {
       if (creatingKind === "file") {
         await onCreateFile(clean);
@@ -207,29 +182,18 @@ export function FileExplorer({
       setCreatingKind(null);
       setNewPathInput("");
     } finally {
-      setSaving(false);
+      setCreating(false);
     }
   };
-
-  const originalText = preview ? originalTexts[preview.path] : undefined;
-  const hasDiff =
-    Boolean(preview && !preview.isBinary && originalText !== undefined && originalText !== (preview.textPreview ?? ""));
-  const diffRows = useMemo(
-    () =>
-      hasDiff && preview
-        ? computeLineDiff(originalText ?? "", preview.textPreview ?? "")
-        : [],
-    [hasDiff, originalText, preview],
-  );
 
   const renderNodes = (nodes: TreeNode[], depth: number) =>
     nodes.map((node) => {
       const isOpen = expanded[node.fullPath] ?? true;
-      const origin = node.entry?.origin;
+      const origin = editedPaths.has(node.fullPath) ? "edited" : node.entry?.origin;
       const originColor =
         origin === "generated" || origin === "created"
           ? "badge-ok"
-          : origin === "modified"
+          : origin === "modified" || origin === "edited"
             ? "badge-warn"
             : "";
 
@@ -242,9 +206,24 @@ export function FileExplorer({
               onClick={() => toggleDir(node.fullPath)}
             >
               <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
-                {isOpen ? <ChevronDown size={12} color="#94a3b8" /> : <ChevronRight size={12} color="#94a3b8" />}
-                {isOpen ? <FolderOpen size={13} color="#fbbf24" /> : <Folder size={13} color="#fbbf24" />}
-                <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {isOpen ? (
+                  <ChevronDown size={12} color="var(--text-muted)" />
+                ) : (
+                  <ChevronRight size={12} color="var(--text-muted)" />
+                )}
+                {isOpen ? (
+                  <FolderOpen size={13} color="#fbbf24" />
+                ) : (
+                  <Folder size={13} color="#fbbf24" />
+                )}
+                <span
+                  style={{
+                    fontWeight: 600,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
                   {node.name}
                 </span>
               </div>
@@ -259,6 +238,8 @@ export function FileExplorer({
         );
       }
 
+      const isDirty = dirtyPaths.has(node.fullPath);
+
       return (
         <div
           key={`file:${node.fullPath}`}
@@ -267,7 +248,7 @@ export function FileExplorer({
           onClick={() => onInspectFile(node.fullPath)}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-            <FileText size={13} color="#94a3b8" style={{ flexShrink: 0 }} />
+            <FileTypeIcon name={node.name} />
             <span
               style={{
                 overflow: "hidden",
@@ -277,11 +258,14 @@ export function FileExplorer({
               title={node.fullPath}
             >
               {node.name}
+              {isDirty ? " •" : ""}
             </span>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
             {node.entry && (
-              <span style={{ fontSize: 10, color: "#64748b" }}>{formatBytes(node.entry.size)}</span>
+              <span style={{ fontSize: 10, color: "var(--text-dim)" }}>
+                {formatBytes(node.entry.size)}
+              </span>
             )}
             {origin && (
               <span className={`badge ${originColor}`} style={{ fontSize: 10 }}>
@@ -295,7 +279,7 @@ export function FileExplorer({
                 onInspectFile(node.fullPath);
               }}
               style={{ padding: "2px 6px", fontSize: 11 }}
-              title="Inspect / Edit in sandbox"
+              title="Open in File Viewer & Editor tab"
             >
               <Eye size={11} />
             </button>
@@ -375,8 +359,8 @@ export function FileExplorer({
             display: "flex",
             gap: 4,
             padding: "6px 8px",
-            background: "#0b1220",
-            borderBottom: "1px solid #1e293b",
+            background: "var(--bg-surface)",
+            borderBottom: "1px solid var(--border)",
           }}
         >
           <input
@@ -387,8 +371,8 @@ export function FileExplorer({
             autoFocus
             style={{ flex: 1, fontSize: 11, padding: "4px 6px" }}
           />
-          <button type="submit" className="primary" disabled={saving} style={{ padding: "4px 8px", fontSize: 11 }}>
-            {saving ? "..." : "Create"}
+          <button type="submit" className="primary" disabled={creating} style={{ padding: "4px 8px", fontSize: 11 }}>
+            {creating ? "..." : "Create"}
           </button>
           <button
             type="button"
@@ -405,9 +389,9 @@ export function FileExplorer({
           style={{
             padding: "6px 12px",
             fontSize: 11,
-            background: "#0c4a6e55",
-            color: "#7dd3fc",
-            borderBottom: "1px solid #1e293b",
+            background: "var(--info-bg)",
+            color: "var(--info-fg)",
+            borderBottom: "1px solid var(--border)",
           }}
         >
           Loading files and scanning project structure...
@@ -416,107 +400,13 @@ export function FileExplorer({
 
       <div className="scroll-area">
         {tree.length === 0 ? (
-          <div style={{ padding: 14, fontSize: 12, color: "#64748b" }}>
+          <div style={{ padding: 14, fontSize: 12, color: "var(--text-dim)" }}>
             No files loaded yet. Drop files, select a template, or click <FilePlus size={12} /> to code straight in sandbox RAM.
           </div>
         ) : (
           renderNodes(tree, 0)
         )}
       </div>
-
-      {preview && (
-        <div style={{ borderTop: "1px solid #1e293b", maxHeight: "42%", display: "flex", flexDirection: "column" }}>
-          <div className="panel-header">
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {preview.path} ({formatBytes(preview.size)})
-            </span>
-            <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
-              {hasDiff && (
-                <button
-                  type="button"
-                  className={viewMode === "diff" ? "primary" : ""}
-                  onClick={() => setViewMode(viewMode === "diff" ? "view" : "diff")}
-                  style={{ padding: "2px 7px", fontSize: 11 }}
-                  title="Compare modified file against original staged contents"
-                >
-                  <GitCompare size={11} /> Diff
-                </button>
-              )}
-              {!preview.isBinary && hasActiveSession && (
-                viewMode === "edit" ? (
-                  <button
-                    type="button"
-                    className="primary"
-                    disabled={saving}
-                    onClick={() => void handleSave()}
-                    style={{ padding: "2px 8px", fontSize: 11 }}
-                    title="Save edited file into sandbox RAM (ready for Warm Re-Run)"
-                  >
-                    <Save size={11} /> {saving ? "Saving..." : "Save RAM"}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setViewMode("edit")}
-                    style={{ padding: "2px 8px", fontSize: 11 }}
-                    title="Edit in-memory inside sandbox"
-                  >
-                    <Edit3 size={11} /> Edit
-                  </button>
-                )
-              )}
-              <button
-                type="button"
-                onClick={() => onPullFile(preview.path)}
-                style={{ padding: "2px 8px", fontSize: 11 }}
-              >
-                <Download size={11} /> Pull
-              </button>
-            </div>
-          </div>
-          <div className="scroll-area" style={{ background: "#020617", display: "flex", flexDirection: "column" }}>
-            {viewMode === "edit" ? (
-              <textarea
-                value={draftText}
-                onChange={(e) => setDraftText(e.target.value)}
-                spellCheck={false}
-                style={{
-                  width: "100%",
-                  minHeight: 160,
-                  flex: 1,
-                  background: "#020617",
-                  color: "#e2e8f0",
-                  border: "none",
-                  outline: "none",
-                  padding: 10,
-                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-                  fontSize: 11,
-                  resize: "none",
-                }}
-              />
-            ) : viewMode === "diff" ? (
-              <pre className="mono-box" style={{ padding: 8 }}>
-                {diffRows.map((r, idx) => (
-                  <div
-                    key={idx}
-                    style={{
-                      background: r.kind === "add" ? "#064e3b55" : r.kind === "del" ? "#7f1d1d55" : "transparent",
-                      color: r.kind === "add" ? "#6ee7b7" : r.kind === "del" ? "#fca5a5" : "#94a3b8",
-                    }}
-                  >
-                    {r.kind === "add" ? "+ " : r.kind === "del" ? "- " : "  "}
-                    {r.text}
-                  </div>
-                ))}
-              </pre>
-            ) : (
-              <pre className="mono-box">
-                {preview.isBinary ? preview.hexPreview : (preview.textPreview ?? preview.hexPreview)}
-              </pre>
-            )}
-          </div>
-        </div>
-      )}
     </div>
   );
 }
