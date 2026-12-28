@@ -231,6 +231,23 @@ impl SandboxSession for VmSandboxSession {
             self.push_files(initial).await?;
         }
 
+        if options.use_bundled_venv
+            && let Some(ref cap_path) = options.pysexe_capsule_path
+        {
+            emit_session_phase(
+                &app,
+                ResolvedEngine::EphemeralVm,
+                "installing_deps",
+                "Restoring bundled .venv from .pysexe capsule into VM...",
+                net_policy,
+                false,
+                None,
+                vec![],
+                None,
+            );
+            super::agent_import_venv_from_capsule(endpoints.agent_port, std::path::Path::new(cap_path)).await?;
+        }
+
         let start_resp = self
             .agent_rpc(options.to_agent_fields(entrypoint, net_policy, "run"))
             .await?;

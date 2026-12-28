@@ -386,6 +386,14 @@ pub struct StartSandboxRequest {
     pub enable_honeypot: bool,
     #[serde(default)]
     pub sinkhole_rules: Vec<SinkholeRule>,
+    #[serde(default)]
+    pub extra_pip_packages: Vec<String>,
+    #[serde(default)]
+    pub pysexe_capsule_path: Option<String>,
+    #[serde(default)]
+    pub use_bundled_venv: bool,
+    #[serde(default)]
+    pub use_bundled_vm: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -411,12 +419,141 @@ pub struct RerunSandboxRequest {
     pub enable_honeypot: bool,
     #[serde(default)]
     pub sinkhole_rules: Vec<SinkholeRule>,
+    #[serde(default)]
+    pub extra_pip_packages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PushFilesRequest {
     pub paths: Vec<String>,
+    pub uploaded_files: Vec<StagedUploadFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PysexeConfig {
+    pub entrypoint: String,
+    pub engine_mode: EngineMode,
+    pub network_policy: NetworkPolicy,
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+    pub ram_limit_mb: u32,
+    pub enable_gpu: bool,
+    #[serde(default)]
+    pub python_version: String,
+    #[serde(default)]
+    pub system_packages: Vec<String>,
+    #[serde(default)]
+    pub cli_args: String,
+    #[serde(default)]
+    pub env_vars: Vec<(String, String)>,
+    #[serde(default)]
+    pub max_runtime_sec: u32,
+    #[serde(default)]
+    pub enable_https_decrypt: bool,
+    #[serde(default)]
+    pub enable_honeypot: bool,
+    #[serde(default)]
+    pub sinkhole_rules: Vec<SinkholeRule>,
+    #[serde(default)]
+    pub installed_pip_packages: Vec<String>,
+    #[serde(default)]
+    pub ui_theme_id: String,
+    #[serde(default)]
+    pub auto_run_on_open: bool,
+    #[serde(default)]
+    pub retain_full_logs: bool,
+    #[serde(default)]
+    pub include_venv: bool,
+    #[serde(default)]
+    pub include_vm_image: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PysexeStateSnapshot {
+    #[serde(default)]
+    pub file_origins: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub console_lines: Vec<ConsoleLine>,
+    #[serde(default)]
+    pub fs_events: Vec<FsEvent>,
+    #[serde(default)]
+    pub packets: Vec<PacketEvent>,
+    #[serde(default)]
+    pub http_events: Vec<HttpTrafficEvent>,
+    #[serde(default)]
+    pub metrics_history: Vec<ComputeMetrics>,
+    #[serde(default)]
+    pub memory_snapshot: Option<MemorySnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PysexeRevision {
+    pub id: String,
+    pub timestamp: String,
+    pub note: String,
+    pub file_count: usize,
+    pub pip_count: usize,
+    pub raw_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PysexeSnapshotEntry {
+    pub id: String,
+    pub label: String,
+    pub timestamp: String,
+    pub file_count: usize,
+    pub compressed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PysexeManifest {
+    pub format_version: u32,
+    pub pysand_app_version: String,
+    pub name: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub config: PysexeConfig,
+    pub state: PysexeStateSnapshot,
+    #[serde(default)]
+    pub revisions: Vec<PysexeRevision>,
+    #[serde(default)]
+    pub snapshots: Vec<PysexeSnapshotEntry>,
+    #[serde(default)]
+    pub has_bundled_venv: bool,
+    #[serde(default)]
+    pub bundled_venv_bytes: u64,
+    #[serde(default)]
+    pub has_bundled_vm: bool,
+    #[serde(default)]
+    pub bundled_vm_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PysexeSaveResult {
+    pub capsule_path: String,
+    pub file_count: usize,
+    pub skipped_bloat_count: usize,
+    pub raw_bytes: u64,
+    pub compressed_bytes: u64,
+    pub manifest: PysexeManifest,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PysexeLoadResponse {
+    pub capsule_path: String,
+    pub compressed_bytes: u64,
+    pub raw_bytes: u64,
+    pub manifest: PysexeManifest,
+    pub preflight: PreflightReport,
+    pub entries: Vec<SandboxFileEntry>,
     pub uploaded_files: Vec<StagedUploadFile>,
 }
 

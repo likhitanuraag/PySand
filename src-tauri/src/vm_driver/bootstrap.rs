@@ -1,4 +1,4 @@
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, sync::RwLock};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
@@ -9,6 +9,24 @@ use crate::models::{ConsoleLine, VmReadiness};
 
 const GUEST_AGENT_PY: &str = include_str!("../../../vm-image/guest-agent/agent.py");
 
+static CAPSULE_VM_OVERRIDE_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+pub fn set_capsule_vm_dir_override(dir: Option<PathBuf>) {
+    if let Ok(mut g) = CAPSULE_VM_OVERRIDE_DIR.write() {
+        *g = dir;
+    }
+}
+
+pub fn clear_capsule_vm_dir_override() {
+    let old = CAPSULE_VM_OVERRIDE_DIR
+        .write()
+        .ok()
+        .and_then(|mut g| g.take());
+    if let Some(dir) = old {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
 pub fn vm_cache_dir() -> PathBuf {
     let base = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -17,10 +35,17 @@ pub fn vm_cache_dir() -> PathBuf {
     base.join(".cache").join("pysand").join("vm-image")
 }
 
-/// Resolves the active VM image directory, preferring the read-only image bundled
-/// inside the app (`PySand.app/Contents/Resources/resources/vm-image` or
-/// `src-tauri/resources/vm-image`) and falling back to `~/.cache/pysand/vm-image`.
+/// Resolves the active VM image directory, preferring any capsule-bundled VM extracted
+/// for an offline/portable `.pysexe`, then the image bundled inside the app
+/// (`PySand.app/Contents/Resources/resources/vm-image` or `src-tauri/resources/vm-image`),
+/// and falling back to `~/.cache/pysand/vm-image`.
 pub fn resolve_vm_image_dir() -> PathBuf {
+    if let Ok(guard) = CAPSULE_VM_OVERRIDE_DIR.read()
+        && let Some(dir) = guard.as_ref()
+        && dir.join("rootfs.qcow2").exists()
+    {
+        return dir.clone();
+    }
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {

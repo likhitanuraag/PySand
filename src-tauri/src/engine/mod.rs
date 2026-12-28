@@ -35,6 +35,9 @@ pub struct StartRunOptions {
     pub enable_https_decrypt: bool,
     pub enable_honeypot: bool,
     pub sinkhole_rules: Vec<SinkholeRule>,
+    pub extra_pip_packages: Vec<String>,
+    pub pysexe_capsule_path: Option<String>,
+    pub use_bundled_venv: bool,
 }
 
 impl StartRunOptions {
@@ -60,6 +63,7 @@ impl StartRunOptions {
             "enableHttpsDecrypt": self.enable_https_decrypt,
             "enableHoneypot": self.enable_honeypot,
             "sinkholeRules": self.sinkhole_rules,
+            "extraPipPackages": self.extra_pip_packages,
         })
     }
 }
@@ -156,6 +160,26 @@ pub trait SandboxSession: Send + Sync {
             .agent_port()
             .ok_or_else(|| "Sandbox is not running".to_string())?;
         agent_rpc_call(port, json!({ "op": "mkdir", "path": sandbox_path })).await?;
+        Ok(())
+    }
+
+    async fn delete_path(&self, sandbox_path: &str) -> Result<(), String> {
+        let port = self
+            .agent_port()
+            .ok_or_else(|| "Sandbox is not running".to_string())?;
+        agent_rpc_call(port, json!({ "op": "delete_path", "path": sandbox_path })).await?;
+        Ok(())
+    }
+
+    async fn rename_path(&self, old_path: &str, new_path: &str) -> Result<(), String> {
+        let port = self
+            .agent_port()
+            .ok_or_else(|| "Sandbox is not running".to_string())?;
+        agent_rpc_call(
+            port,
+            json!({ "op": "rename_path", "oldPath": old_path, "newPath": new_path }),
+        )
+        .await?;
         Ok(())
     }
 
@@ -287,6 +311,125 @@ pub async fn agent_rpc_call(agent_port: u16, payload: Value) -> Result<Value, St
     tokio::time::timeout(std::time::Duration::from_secs(6), io_future)
         .await
         .map_err(|_| "Timed out waiting for sandbox guest agent reply".to_string())?
+}
+
+pub async fn agent_export_venv_to_file(
+    agent_port: u16,
+    dest_path: &std::path::Path,
+) -> Result<u64, String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", agent_port))
+        .await
+        .map_err(|e| format!("Failed to reach sandbox guest agent: {e}"))?;
+    stream
+        .write_all(b"{\"op\":\"export_venv_stream\"}\n")
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut reader = BufReader::new(stream);
+    let mut header_line = String::new();
+    reader
+        .read_line(&mut header_line)
+        .await
+        .map_err(|e| format!("Failed reading venv export header: {e}"))?;
+    let hdr: Value = serde_json::from_str(&header_line)
+        .map_err(|e| format!("Invalid venv export response: {e}"))?;
+    if hdr["ok"].as_bool() != Some(true) {
+        return Err(hdr["error"]
+            .as_str()
+            .unwrap_or("No sandbox .venv available to export")
+            .to_string());
+    }
+    let expected_size = hdr["size"].as_u64().unwrap_or(0);
+    let mut file = tokio::fs::File::create(dest_path)
+        .await
+        .map_err(|e| format!("Failed creating temp venv archive: {e}"))?;
+    let mut total = 0u64;
+    let mut buf = vec![0u8; 65536];
+    while total < expected_size {
+        let to_read = ((expected_size - total) as usize).min(buf.len());
+        let n = reader
+            .read(&mut buf[..to_read])
+            .await
+            .map_err(|e| format!("Error streaming .venv bytes: {e}"))?;
+        if n == 0 {
+            return Err("Unexpected EOF while streaming .venv from sandbox".to_string());
+        }
+        file.write_all(&buf[..n])
+            .await
+            .map_err(|e| format!("Error writing temp venv archive: {e}"))?;
+        total += n as u64;
+    }
+    Ok(total)
+}
+
+pub async fn agent_import_venv_from_capsule(
+    agent_port: u16,
+    capsule_path: &std::path::Path,
+) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+
+    let Some(tmp_tar) = crate::pysexe::extract_bundled_venv_to_temp(capsule_path)? else {
+        return Ok(());
+    };
+    let size = std::fs::metadata(&tmp_tar)
+        .map_err(|e| format!("Failed reading extracted venv metadata: {e}"))?
+        .len();
+
+    let res = async {
+        let stream = TcpStream::connect(("127.0.0.1", agent_port))
+            .await
+            .map_err(|e| format!("Failed reaching guest agent for .venv restore: {e}"))?;
+        let (read_half, mut write_half) = stream.into_split();
+        let req = json!({ "op": "import_venv_stream", "size": size }).to_string();
+        write_half
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut reader = BufReader::new(read_half);
+        let mut ack = String::new();
+        reader
+            .read_line(&mut ack)
+            .await
+            .map_err(|e| format!("Guest agent failed .venv import handshake: {e}"))?;
+        let ack_json: Value = serde_json::from_str(&ack).unwrap_or(Value::Null);
+        if ack_json["ok"].as_bool() != Some(true) {
+            return Err("Guest agent declined .venv stream".to_string());
+        }
+
+        let mut src = tokio::fs::File::open(&tmp_tar)
+            .await
+            .map_err(|e| format!("Failed opening temp venv archive: {e}"))?;
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let n = src.read(&mut buf).await.map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            write_half.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
+        }
+        write_half.flush().await.map_err(|e| e.to_string())?;
+
+        let mut done_line = String::new();
+        reader
+            .read_line(&mut done_line)
+            .await
+            .map_err(|e| format!("Guest agent timed out extracting bundled .venv: {e}"))?;
+        let done_json: Value = serde_json::from_str(&done_line).unwrap_or(Value::Null);
+        if done_json["ok"].as_bool() != Some(true) {
+            return Err(done_json["error"]
+                .as_str()
+                .unwrap_or("Failed extracting bundled .venv inside sandbox")
+                .to_string());
+        }
+        Ok(())
+    }
+    .await;
+
+    let _ = std::fs::remove_file(&tmp_tar);
+    res
 }
 
 pub fn emit_session_phase(

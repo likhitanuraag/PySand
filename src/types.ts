@@ -315,3 +315,88 @@ export interface SessionStatus {
   webUiPorts: number[];
   vncWsPort: number | null;
 }
+
+export interface PysexeConfig {
+  entrypoint: string;
+  engineMode: EngineMode;
+  networkPolicy: NetworkPolicy;
+  allowedDomains: string[];
+  ramLimitMb: number;
+  enableGpu: boolean;
+  pythonVersion: string;
+  systemPackages: string[];
+  cliArgs: string;
+  envVars: [string, string][];
+  maxRuntimeSec: number;
+  enableHttpsDecrypt: boolean;
+  enableHoneypot: boolean;
+  sinkholeRules: SinkholeRule[];
+  installedPipPackages: string[];
+  uiThemeId: string;
+  autoRunOnOpen: boolean;
+  retainFullLogs: boolean;
+  includeVenv: boolean;
+  includeVmImage: boolean;
+}
+
+export interface PysexeStateSnapshot {
+  fileOrigins: Record<string, string>;
+  consoleLines: ConsoleLine[];
+  fsEvents: FsEvent[];
+  packets: PacketEvent[];
+  httpEvents: HttpTrafficEvent[];
+  metricsHistory: ComputeMetrics[];
+  memorySnapshot: MemorySnapshot | null;
+}
+
+export interface PysexeRevision {
+  id: string;
+  timestamp: string;
+  note: string;
+  fileCount: number;
+  pipCount: number;
+  rawBytes: number;
+}
+
+export interface PysexeSnapshotEntry {
+  id: string;
+  label: string;
+  timestamp: string;
+  fileCount: number;
+  compressedBytes: number;
+}
+
+export interface PysexeManifest {
+  formatVersion: number;
+  pysandAppVersion: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+  config: PysexeConfig;
+  state: PysexeStateSnapshot;
+  revisions: PysexeRevision[];
+  snapshots: PysexeSnapshotEntry[];
+  hasBundledVenv: boolean;
+  bundledVenvBytes: number;
+  hasBundledVm: boolean;
+  bundledVmBytes: number;
+}
+
+export interface PysexeSaveResult {
+  capsulePath: string;
+  fileCount: number;
+  skippedBloatCount: number;
+  rawBytes: number;
+  compressedBytes: number;
+  manifest: PysexeManifest;
+}
+
+export interface PysexeLoadResponse {
+  capsulePath: string;
+  compressedBytes: number;
+  rawBytes: number;
+  manifest: PysexeManifest;
+  preflight: PreflightReport;
+  entries: SandboxFileEntry[];
+  uploadedFiles: { relativePath: string; bytes: number[] }[];
+}

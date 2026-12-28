@@ -1820,6 +1820,7 @@ def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> 
     enable_https_decrypt = bool(req.get("enableHttpsDecrypt", False))
     enable_honeypot = bool(req.get("enableHoneypot", False))
     sinkhole_rules = list(req.get("sinkholeRules") or [])
+    extra_pip = [str(p).strip() for p in (req.get("extraPipPackages") or []) if str(p).strip()]
 
     timer: threading.Timer | None = None
     audit_stop = threading.Event()
@@ -1897,10 +1898,19 @@ def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> 
                     emit_console("system", f"Auto-detected third-party imports: {', '.join(fallback)}")
                 packages_to_install = fallback
 
+        if extra_pip:
+            existing_names = {re.split(r"[=<>!~;\s\[]", p, maxsplit=1)[0].lower() for p in packages_to_install}
+            for ep in extra_pip:
+                ep_name = re.split(r"[=<>!~;\s\[]", ep, maxsplit=1)[0].lower()
+                if ep_name and ep_name not in existing_names:
+                    packages_to_install.append(ep)
+                    existing_names.add(ep_name)
+
         if is_pytest and "pytest" not in packages_to_install:
             packages_to_install.append("pytest")
 
         custom_py = python_version if python_version and python_version not in ("system", "default") else ""
+        bundled_venv_marker = (SANDBOX_ROOT / ".pysand-bundled-venv").is_file()
         needs_venv = bool(packages_to_install or custom_py)
         req_sig_payload = f"py={custom_py}\n" + "\n".join(packages_to_install)
         req_sig = hashlib.sha256(req_sig_payload.encode("utf-8")).hexdigest()
@@ -1910,7 +1920,10 @@ def run_worker_lifecycle(run_id: int, req: dict, skip_install: bool = False) -> 
             and sig_file.read_text(encoding="utf-8", errors="ignore").strip() == req_sig
         )
 
-        if needs_venv:
+        if bundled_venv_marker and venv_python.is_file() and not custom_py:
+            python_bin = str(venv_python)
+            emit_console("system", "Using pre-bundled .venv runtime restored from .pysexe capsule.")
+        elif needs_venv:
             if skip_install and venv_python.is_file() and (not custom_py or venv_already_warm):
                 python_bin = str(venv_python)
                 emit_console("system", "Warm Re-Run: reusing existing virtualenv.")
@@ -2153,6 +2166,7 @@ def handle_run_command(req: dict, is_rerun: bool = False) -> dict:
             "enableHttpsDecrypt",
             "enableHoneypot",
             "sinkholeRules",
+            "extraPipPackages",
         ):
             if key in req and req[key] is not None:
                 merged[key] = req[key]
@@ -2302,6 +2316,73 @@ def handle_client(conn: socket.socket) -> None:
                     upstream.close()
                     return
 
+                if op == "export_venv_stream":
+                    venv_dir = (
+                        Path("/var/tmp/pysand-venv")
+                        if os.environ.get("PYSAND_ENGINE") != "docker"
+                        else SANDBOX_ROOT / ".venv"
+                    )
+                    if not venv_dir.is_dir():
+                        conn.sendall(
+                            (json.dumps({"ok": False, "error": "No sandbox .venv created yet in this session"}) + "\n").encode("utf-8")
+                        )
+                        return
+                    tmp_tar = Path("/var/tmp/pysand-venv-export.tar.gz")
+                    try:
+                        subprocess.run(
+                            ["tar", "-czf", str(tmp_tar), "-C", str(venv_dir.parent), venv_dir.name],
+                            check=True,
+                        )
+                        sz = tmp_tar.stat().st_size
+                        conn.sendall((json.dumps({"ok": True, "size": sz}) + "\n").encode("utf-8"))
+                        with tmp_tar.open("rb") as fh:
+                            while True:
+                                chunk = fh.read(65536)
+                                if not chunk:
+                                    break
+                                conn.sendall(chunk)
+                    finally:
+                        tmp_tar.unlink(missing_ok=True)
+                    return
+
+                if op == "import_venv_stream":
+                    sz = int(req.get("size") or 0)
+                    venv_dir = (
+                        Path("/var/tmp/pysand-venv")
+                        if os.environ.get("PYSAND_ENGINE") != "docker"
+                        else SANDBOX_ROOT / ".venv"
+                    )
+                    tmp_tar = Path("/var/tmp/pysand-venv-import.tar.gz")
+                    try:
+                        conn.sendall(b'{"ok":true}\n')
+                        with tmp_tar.open("wb") as fh:
+                            remaining = sz
+                            if buf:
+                                take = buf[:remaining]
+                                fh.write(take)
+                                buf = buf[len(take):]
+                                remaining -= len(take)
+                            while remaining > 0:
+                                data = conn.recv(min(65536, remaining))
+                                if not data:
+                                    raise RuntimeError("Unexpected EOF receiving .venv stream")
+                                fh.write(data)
+                                remaining -= len(data)
+                        if venv_dir.exists():
+                            shutil.rmtree(venv_dir, ignore_errors=True)
+                        venv_dir.parent.mkdir(parents=True, exist_ok=True)
+                        subprocess.run(
+                            ["tar", "-xzf", str(tmp_tar), "-C", str(venv_dir.parent)],
+                            check=True,
+                        )
+                        (SANDBOX_ROOT / ".pysand-bundled-venv").write_text("1", encoding="utf-8")
+                        conn.sendall(b'{"ok":true}\n')
+                    except Exception as exc:
+                        conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+                    finally:
+                        tmp_tar.unlink(missing_ok=True)
+                    return
+
                 if op == "stream_events":
                     q: queue.Queue[dict] = queue.Queue(maxsize=2048)
                     with SUBSCRIBERS_LOCK:
@@ -2343,6 +2424,43 @@ def handle_client(conn: socket.socket) -> None:
                     elif op == "mkdir":
                         dest = safe_sandbox_path(req["path"])
                         dest.mkdir(parents=True, exist_ok=True)
+                        resp = {"ok": True}
+                    elif op == "delete_path":
+                        rel = str(req["path"]).lstrip("/")
+                        target = safe_sandbox_path(rel)
+                        if target == SANDBOX_ROOT:
+                            raise ValueError("Cannot delete sandbox root")
+                        if target.is_dir():
+                            shutil.rmtree(target)
+                        elif target.exists() or target.is_symlink():
+                            target.unlink()
+                        for k in [k for k in KNOWN_FILES if k == rel or k.startswith(rel + "/")]:
+                            KNOWN_FILES.pop(k, None)
+                        for k in [k for k in PUSHED_BASELINE if k == rel or k.startswith(rel + "/")]:
+                            PUSHED_BASELINE.pop(k, None)
+                        emit_event("fs", {"timestamp": now_hms(), "op": "DELETE", "path": rel, "detail": "deleted"})
+                        resp = {"ok": True}
+                    elif op == "rename_path":
+                        old_rel = str(req["oldPath"]).lstrip("/")
+                        new_rel = str(req["newPath"]).lstrip("/")
+                        src = safe_sandbox_path(old_rel)
+                        dst = safe_sandbox_path(new_rel)
+                        if src == SANDBOX_ROOT or dst == SANDBOX_ROOT:
+                            raise ValueError("Invalid rename target")
+                        if not src.exists():
+                            raise ValueError(f"Path not found: {old_rel}")
+                        if dst.exists():
+                            raise ValueError(f"Destination already exists: {new_rel}")
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        src.rename(dst)
+                        KNOWN_FILES.clear()
+                        for k in list(PUSHED_BASELINE.keys()):
+                            if k == old_rel:
+                                PUSHED_BASELINE[new_rel] = PUSHED_BASELINE.pop(k)
+                            elif k.startswith(old_rel + "/"):
+                                suffix = k[len(old_rel):]
+                                PUSHED_BASELINE[new_rel + suffix] = PUSHED_BASELINE.pop(k)
+                        emit_event("fs", {"timestamp": now_hms(), "op": "WRITE", "path": new_rel, "detail": f"renamed from {old_rel}"})
                         resp = {"ok": True}
                     elif op == "set_network_policy":
                         new_pol = str(req.get("networkPolicy", "offline"))

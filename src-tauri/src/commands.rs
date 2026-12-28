@@ -8,7 +8,7 @@ use tokio::sync::{Mutex, Notify, RwLock};
 use crate::{
     capabilities::detect_capabilities,
     engine::{
-        SandboxSession, StartRunOptions,
+        SandboxSession, StartRunOptions, agent_export_venv_to_file,
         docker_session::{DockerSandboxSession, wipe_all_docker_artifacts},
         vm_session::VmSandboxSession,
     },
@@ -19,6 +19,7 @@ use crate::{
         ArchiveEntryInfo, CapturedWindowEndpoint, ComputeMetrics, ConsoleLine, EngineMode,
         FileContentPreview, MemoryInspectResult, MemoryScanMatch, MemorySnapshot, NetworkPolicy,
         PacketEvent, PipPackageInfo, PreflightWithFiles, ProjectSearchMatch, PushFilesRequest,
+        PysexeConfig, PysexeLoadResponse, PysexeSaveResult, PysexeStateSnapshot,
         RerunSandboxRequest, ResolvedEngine, SandboxFileEntry, SandboxSnapshotInfo, SessionStatus,
         SqliteInspectResponse, StagedUploadFile, StartSandboxRequest, SystemCapabilities, TermInfo,
         VmReadiness,
@@ -26,6 +27,11 @@ use crate::{
     monitor::{
         build_file_preview, export_packets_as_pcap, inspect_sqlite_bytes, inspect_zip_bytes,
         write_stored_zip,
+    },
+    pysexe::{
+        PysexeRuntimeBundle, create_pysexe_file, extract_bundled_vm_to_temp, is_pysexe_bloat_path,
+        load_pysexe_file, restore_pysexe_snapshot as restore_pysexe_snapshot_file,
+        update_pysexe_file,
     },
     vm_driver::bootstrap,
 };
@@ -56,6 +62,7 @@ pub struct SandboxState {
     pub wipe_notify: Arc<Notify>,
     pub wifi_bridge: Arc<Mutex<HostWifiBridgeController>>,
     pub hw_bridge: Arc<Mutex<HostHardwareBridgeController>>,
+    pub pending_open_pysexe: Mutex<Vec<String>>,
 }
 
 impl Default for SandboxState {
@@ -67,6 +74,7 @@ impl Default for SandboxState {
             wipe_notify: Arc::new(Notify::new()),
             wifi_bridge: Arc::new(Mutex::new(HostWifiBridgeController::default())),
             hw_bridge: Arc::new(Mutex::new(HostHardwareBridgeController::default())),
+            pending_open_pysexe: Mutex::new(Vec::new()),
         }
     }
 }
@@ -123,6 +131,20 @@ pub async fn start_sandbox(
         EngineMode::Docker => ResolvedEngine::Docker,
     };
 
+    bootstrap::clear_capsule_vm_dir_override();
+    if engine == ResolvedEngine::EphemeralVm
+        && request.use_bundled_vm
+        && let Some(ref cap_path) = request.pysexe_capsule_path
+    {
+        let cap = std::path::PathBuf::from(cap_path);
+        if let Some(extracted_vm_dir) = tokio::task::spawn_blocking(move || extract_bundled_vm_to_temp(&cap))
+            .await
+            .map_err(|e| format!("VM extraction task panicked: {e}"))??
+        {
+            bootstrap::set_capsule_vm_dir_override(Some(extracted_vm_dir));
+        }
+    }
+
     state.packets.lock().await.clear();
 
     let mut session: Box<dyn SandboxSession> = match engine {
@@ -143,6 +165,9 @@ pub async fn start_sandbox(
         enable_https_decrypt: request.enable_https_decrypt,
         enable_honeypot: request.enable_honeypot,
         sinkhole_rules: request.sinkhole_rules,
+        extra_pip_packages: request.extra_pip_packages,
+        pysexe_capsule_path: request.pysexe_capsule_path,
+        use_bundled_venv: request.use_bundled_venv,
     };
     let exec_result = tokio::select! {
         res = session.start_execution(
@@ -327,6 +352,9 @@ pub async fn rerun_sandbox(
         enable_https_decrypt: request.enable_https_decrypt,
         enable_honeypot: request.enable_honeypot,
         sinkhole_rules: request.sinkhole_rules,
+        extra_pip_packages: request.extra_pip_packages,
+        pysexe_capsule_path: None,
+        use_bundled_venv: false,
     };
     let (web_ui_port, vnc_ws_port) = session
         .rerun_execution(&request.entrypoint, request.network_policy, options)
@@ -819,6 +847,261 @@ pub async fn search_sandbox_project(
 }
 
 #[tauri::command]
+pub async fn delete_sandbox_path(
+    state: State<'_, SandboxState>,
+    path: String,
+) -> Result<Vec<SandboxFileEntry>, String> {
+    let guard = state.session.read().await;
+    let session = guard
+        .as_ref()
+        .ok_or_else(|| "No active sandbox session".to_string())?;
+    session.delete_path(&path).await?;
+    session.list_files().await
+}
+
+#[tauri::command]
+pub async fn rename_sandbox_path(
+    state: State<'_, SandboxState>,
+    old_path: String,
+    new_path: String,
+) -> Result<Vec<SandboxFileEntry>, String> {
+    let guard = state.session.read().await;
+    let session = guard
+        .as_ref()
+        .ok_or_else(|| "No active sandbox session".to_string())?;
+    session.rename_path(&old_path, &new_path).await?;
+    session.list_files().await
+}
+
+#[tauri::command]
+pub async fn materialize_staged_files(
+    paths: Vec<String>,
+    uploaded_files: Vec<StagedUploadFile>,
+) -> Result<Vec<StagedUploadFile>, String> {
+    let collected = collect_staged_files(&paths, &uploaded_files)?;
+    Ok(collected
+        .into_iter()
+        .map(|(relative_path, bytes)| StagedUploadFile {
+            relative_path,
+            bytes,
+        })
+        .collect())
+}
+
+async fn gather_capsule_workspace_and_pip(
+    state: &State<'_, SandboxState>,
+    paths: &[String],
+    uploaded_files: &[StagedUploadFile],
+    config: &mut PysexeConfig,
+    sandbox_state: &mut PysexeStateSnapshot,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut live_files: Option<Vec<(String, Vec<u8>)>> = None;
+    {
+        let guard = state.session.read().await;
+        if let Some(session) = guard.as_ref()
+            && let Ok(entries) = session.list_files().await
+        {
+            let mut collected = Vec::new();
+            for entry in entries {
+                if entry.is_dir || is_pysexe_bloat_path(&entry.path) {
+                    continue;
+                }
+                if let Ok(bytes) = session.read_file(&entry.path).await {
+                    sandbox_state
+                        .file_origins
+                        .entry(entry.path.clone())
+                        .or_insert_with(|| entry.origin.clone());
+                    collected.push((entry.path, bytes));
+                }
+            }
+            if config.installed_pip_packages.is_empty()
+                && let Ok(pip_list) = session.pip_list().await
+            {
+                config.installed_pip_packages = pip_list
+                    .into_iter()
+                    .map(|p| format!("{}=={}", p.name, p.version))
+                    .collect();
+            }
+            live_files = Some(collected);
+        }
+    }
+
+    match live_files {
+        Some(files) => Ok(files),
+        None => collect_staged_files(paths, uploaded_files),
+    }
+}
+
+async fn build_runtime_bundle(
+    state: &State<'_, SandboxState>,
+    include_venv: bool,
+    include_vm_image: bool,
+    is_update: bool,
+) -> Result<(PysexeRuntimeBundle, Option<std::path::PathBuf>), String> {
+    let mut bundle = PysexeRuntimeBundle {
+        venv_tar_gz_path: None,
+        vm_image_dir: None,
+        include_venv,
+        include_vm_image,
+    };
+    let mut temp_venv: Option<std::path::PathBuf> = None;
+
+    if include_venv {
+        let maybe_port = {
+            let guard = state.session.read().await;
+            guard.as_ref().and_then(|s| s.agent_port())
+        };
+        if let Some(port) = maybe_port {
+            let tmp_path = std::env::temp_dir().join(format!(
+                "pysand-export-venv-{}-{}.tar.gz",
+                std::process::id(),
+                Utc::now().timestamp_millis()
+            ));
+            match agent_export_venv_to_file(port, &tmp_path).await {
+                Ok(_) => {
+                    bundle.venv_tar_gz_path = Some(tmp_path.clone());
+                    temp_venv = Some(tmp_path);
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    if !is_update {
+                        return Err(format!(
+                            "Cannot bundle .venv yet: {err}. Run your project once with packages installed first."
+                        ));
+                    }
+                }
+            }
+        } else if !is_update {
+            return Err(
+                "To bundle sandbox .venv into a new .pysexe, boot/run your project once so packages are installed."
+                    .to_string(),
+            );
+        }
+    }
+
+    if include_vm_image {
+        let dir = bootstrap::resolve_vm_image_dir();
+        if dir.join("rootfs.qcow2").is_file() {
+            bundle.vm_image_dir = Some(dir);
+        } else if !is_update {
+            return Err(format!(
+                "No Linux VM image (rootfs.qcow2) found at {} to bundle into .pysexe.",
+                dir.display()
+            ));
+        }
+    }
+
+    Ok((bundle, temp_venv))
+}
+
+#[tauri::command]
+pub async fn create_pysexe_capsule(
+    state: State<'_, SandboxState>,
+    capsule_path: String,
+    name: String,
+    mut config: PysexeConfig,
+    mut sandbox_state: PysexeStateSnapshot,
+    paths: Vec<String>,
+    uploaded_files: Vec<StagedUploadFile>,
+    revision_note: String,
+    save_snapshot_label: Option<String>,
+) -> Result<PysexeSaveResult, String> {
+    let files = gather_capsule_workspace_and_pip(
+        &state,
+        &paths,
+        &uploaded_files,
+        &mut config,
+        &mut sandbox_state,
+    )
+    .await?;
+    let (bundle, temp_venv) =
+        build_runtime_bundle(&state, config.include_venv, config.include_vm_image, false).await?;
+
+    let cap = std::path::PathBuf::from(&capsule_path);
+    let res = tokio::task::spawn_blocking(move || {
+        create_pysexe_file(
+            &cap,
+            name,
+            config,
+            sandbox_state,
+            files,
+            revision_note,
+            save_snapshot_label,
+            &bundle,
+        )
+    })
+    .await
+    .map_err(|e| format!("Failed creating .pysexe capsule: {e}"));
+
+    if let Some(tmp) = temp_venv {
+        let _ = fs::remove_file(tmp);
+    }
+    res?
+}
+
+#[tauri::command]
+pub async fn update_pysexe_capsule(
+    state: State<'_, SandboxState>,
+    capsule_path: String,
+    mut config: PysexeConfig,
+    mut sandbox_state: PysexeStateSnapshot,
+    paths: Vec<String>,
+    uploaded_files: Vec<StagedUploadFile>,
+    revision_note: String,
+    save_snapshot_label: Option<String>,
+) -> Result<PysexeSaveResult, String> {
+    let files = gather_capsule_workspace_and_pip(
+        &state,
+        &paths,
+        &uploaded_files,
+        &mut config,
+        &mut sandbox_state,
+    )
+    .await?;
+    let (bundle, temp_venv) =
+        build_runtime_bundle(&state, config.include_venv, config.include_vm_image, true).await?;
+
+    let cap = std::path::PathBuf::from(&capsule_path);
+    let res = tokio::task::spawn_blocking(move || {
+        update_pysexe_file(
+            &cap,
+            config,
+            sandbox_state,
+            files,
+            revision_note,
+            save_snapshot_label,
+            &bundle,
+        )
+    })
+    .await
+    .map_err(|e| format!("Failed updating .pysexe capsule: {e}"));
+
+    if let Some(tmp) = temp_venv {
+        let _ = fs::remove_file(tmp);
+    }
+    res?
+}
+
+#[tauri::command]
+pub async fn load_pysexe_capsule(capsule_path: String) -> Result<PysexeLoadResponse, String> {
+    load_pysexe_file(std::path::Path::new(&capsule_path))
+}
+
+#[tauri::command]
+pub async fn restore_pysexe_snapshot(
+    capsule_path: String,
+    snapshot_id: String,
+) -> Result<PysexeLoadResponse, String> {
+    restore_pysexe_snapshot_file(std::path::Path::new(&capsule_path), &snapshot_id)
+}
+
+#[tauri::command]
+pub async fn take_pending_pysexe_opens(state: State<'_, SandboxState>) -> Result<Vec<String>, String> {
+    let mut guard = state.pending_open_pysexe.lock().await;
+    Ok(std::mem::take(&mut *guard))
+}
+
+#[tauri::command]
 pub async fn stop_and_wipe_sandbox(
     app: AppHandle,
     state: State<'_, SandboxState>,
@@ -837,6 +1120,7 @@ pub async fn stop_and_wipe_sandbox(
         }
     }
     let docker_wipe_msg = wipe_all_docker_artifacts().await?;
+    bootstrap::clear_capsule_vm_dir_override();
     let _ = app.emit(
         "sandbox://console",
         ConsoleLine {

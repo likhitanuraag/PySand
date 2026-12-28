@@ -33,6 +33,15 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "resources": ["resources/vm-image/*", "resources/qemu/*"]
+    "resources": ["resources/vm-image/*", "resources/qemu/*"],
+    "fileAssociations": [
+      {
+        "ext": ["pysexe"],
+        "name": "PySand Executable Capsule",
+        "description": "Self-contained PySand isolated Python sandbox executable",
+        "role": "Viewer",
+        "mimeType": "application/x-pysand-capsule"
+      }
+    ]
   }
 }

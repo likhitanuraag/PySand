@@ -3,12 +3,14 @@ import {
   Activity,
   AlertTriangle,
   BookmarkPlus,
+  Box,
   Camera,
   Cpu,
   DownloadCloud,
   FileCode2,
   FileDown,
   FlaskConical,
+  FolderOpen,
   Gauge,
   HardDrive,
   Loader2,
@@ -19,6 +21,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Save,
   Shield,
   ShieldAlert,
   SlidersHorizontal,
@@ -32,8 +35,10 @@ import {
   captureGuiWindow,
   checkVmReadiness,
   closeSandboxTerminal,
+  createPysexeCapsule,
   createSandboxFolder,
   createSandboxSnapshot,
+  deleteSandboxPath,
   dumpMemorySnapshot,
   exportCreatedZip,
   exportPcap,
@@ -49,16 +54,22 @@ import {
   listSandboxFiles,
   listSandboxPipPackages,
   listSandboxSnapshots,
+  loadPysexeCapsule,
+  materializeStagedFiles,
   openSandboxTerminal,
   pauseSandbox,
   pickFilesOrFolder,
+  pickPysexeOpenPath,
+  pickPysexeSavePath,
   pickSavePath,
   previewSandboxFile,
   previewStagedFile,
   pullSandboxFile,
   pushFilesToSandbox,
+  renameSandboxPath,
   rerunSandbox,
   resizeSandboxTerminal,
+  restorePysexeSnapshot,
   restoreSandboxSnapshot,
   resumeSandbox,
   runSandboxShell,
@@ -74,6 +85,8 @@ import {
   stopAndWipeSandbox,
   subscribeDragDrop,
   subscribeSandboxEvents,
+  takePendingPysexeOpens,
+  updatePysexeCapsule,
   writeSandboxFile,
   writeSandboxFileB64,
   type StagedUploadFile,
@@ -86,6 +99,7 @@ import { MemoryInspector } from "./components/MemoryInspector";
 import { MetricsPane } from "./components/MetricsPane";
 import { NetworkInspector } from "./components/NetworkInspector";
 import { PreviewPane } from "./components/PreviewPane";
+import { PysexeModal } from "./components/PysexeModal";
 import {
   PYSAND_THEMES,
   THEME_STORAGE_KEY,
@@ -109,6 +123,11 @@ import type {
   PacketEvent,
   PipPackageInfo,
   PreflightReport,
+  PysexeConfig,
+  PysexeLoadResponse,
+  PysexeManifest,
+  PysexeSaveResult,
+  PysexeStateSnapshot,
   SandboxFileEntry,
   SandboxPhase,
   SandboxSnapshotInfo,
@@ -319,8 +338,18 @@ export default function App() {
   const [enableHttpsDecrypt, setEnableHttpsDecrypt] = useState<boolean>(false);
   const [snapshots, setSnapshots] = useState<SandboxSnapshotInfo[]>([]);
   const [pipPackages, setPipPackages] = useState<PipPackageInfo[]>([]);
+  const [extraPipPackages, setExtraPipPackages] = useState<string[]>([]);
   const [pipInstallText, setPipInstallText] = useState<string>("");
   const [installingPip, setInstallingPip] = useState<boolean>(false);
+  const [activePysexePath, setActivePysexePath] = useState<string | null>(null);
+  const [activePysexeManifest, setActivePysexeManifest] = useState<PysexeManifest | null>(null);
+  const [pysexeModalMode, setPysexeModalMode] = useState<"create" | "manage" | null>(null);
+  const [pysexeAutoRunOnOpen, setPysexeAutoRunOnOpen] = useState<boolean>(false);
+  const [pysexeRetainFullLogs, setPysexeRetainFullLogs] = useState<boolean>(false);
+  const [pysexeIncludeVenv, setPysexeIncludeVenv] = useState<boolean>(false);
+  const [pysexeIncludeVmImage, setPysexeIncludeVmImage] = useState<boolean>(false);
+  const [savingPysexe, setSavingPysexe] = useState<boolean>(false);
+  const [lastPysexeSave, setLastPysexeSave] = useState<PysexeSaveResult | null>(null);
   const [editorFocusTarget, setEditorFocusTarget] = useState<{
     path: string;
     line: number;
@@ -475,6 +504,9 @@ export default function App() {
         }
       },
       onFilesUpdated: (latestFiles) => setFiles(latestFiles),
+      onOpenPysexe: (capsulePath) => {
+        void handleLoadPysexeCapsule(capsulePath);
+      },
       onStatus: (next) => {
         setStatus((prev) => ({
           ...next,
@@ -507,6 +539,14 @@ export default function App() {
       cleanupDrag = fn;
     });
 
+    void takePendingPysexeOpens()
+      .then((pending) => {
+        if (pending.length > 0) {
+          void handleLoadPysexeCapsule(pending[pending.length - 1]);
+        }
+      })
+      .catch(() => {});
+
     return () => {
       cleanupEvents?.();
       cleanupDrag?.();
@@ -526,6 +566,10 @@ export default function App() {
 
   const handleDroppedOrSelectedPaths = async (paths: string[]) => {
     setErrorBanner(null);
+    if (paths.length === 1 && paths[0].toLowerCase().endsWith(".pysexe")) {
+      await handleLoadPysexeCapsule(paths[0]);
+      return;
+    }
     setLoadingFiles(true);
     try {
       if (runningRef.current) {
@@ -706,6 +750,12 @@ export default function App() {
         enableHttpsDecrypt,
         enableHoneypot,
         sinkholeRules: parseSinkholeRulesText(sinkholeRulesText),
+        extraPipPackages,
+        pysexeCapsulePath: activePysexePath,
+        useBundledVenv: Boolean(activePysexeManifest?.hasBundledVenv),
+        useBundledVm: Boolean(
+          activePysexeManifest?.hasBundledVm && (pysexeIncludeVmImage || !vmReadiness?.imageReady),
+        ),
       });
       setStatus((prev) => ({
         ...prev,
@@ -755,6 +805,12 @@ export default function App() {
         enableHttpsDecrypt,
         enableHoneypot,
         sinkholeRules: parseSinkholeRulesText(sinkholeRulesText),
+        extraPipPackages,
+        pysexeCapsulePath: activePysexePath,
+        useBundledVenv: Boolean(activePysexeManifest?.hasBundledVenv),
+        useBundledVm: Boolean(
+          activePysexeManifest?.hasBundledVm && (pysexeIncludeVmImage || !vmReadiness?.imageReady),
+        ),
       });
       setStatus((prev) => ({ ...prev, ...next }));
     } catch (err) {
@@ -822,6 +878,7 @@ export default function App() {
       enableHttpsDecrypt,
       enableHoneypot,
       sinkholeRules: parseSinkholeRulesText(sinkholeRulesText),
+      extraPipPackages,
     });
     setStatus((prev) => ({ ...prev, ...next }));
   };
@@ -876,9 +933,440 @@ export default function App() {
 
   const handleCreateSandboxFolder = async (path: string) => {
     setErrorBanner(null);
-    await ensureSessionBooted();
-    const updated = await createSandboxFolder(path);
-    setFiles(updated);
+    const clean = path.trim().replace(/^\/+/, "");
+    if (!clean) return;
+    if (hasActiveSession) {
+      const updated = await createSandboxFolder(clean);
+      setFiles(updated);
+      return;
+    }
+    // Pre-boot: create an empty .gitkeep placeholder marker inside staged folder cleanly or update directory preview
+    const keepPath = `${clean}/.pysand_dir`;
+    const nextUploads = [...stagedUploadsRef.current, { relativePath: keepPath, bytes: [] }];
+    setStagedUploads(nextUploads);
+    setFiles((prev) => {
+      if (prev.some((f) => f.path === clean && f.isDir)) return prev;
+      return [
+        ...prev,
+        {
+          path: clean,
+          size: 0,
+          isDir: true,
+          modifiedAt: "created",
+          origin: "created",
+        },
+      ];
+    });
+  };
+
+  const handleRenameSandboxPath = async (oldPath: string, newPath: string) => {
+    setErrorBanner(null);
+    const cleanOld = oldPath.trim().replace(/^\/+/, "").replace(/\/+$/, "");
+    const cleanNew = newPath.trim().replace(/^\/+/, "").replace(/\/+$/, "");
+    if (!cleanOld || !cleanNew || cleanOld === cleanNew) return;
+
+    const remapPath = (p: string): string | null => {
+      if (p === cleanOld) return cleanNew;
+      if (p.startsWith(`${cleanOld}/`)) return `${cleanNew}${p.slice(cleanOld.length)}`;
+      return null;
+    };
+
+    try {
+      if (hasActiveSession) {
+        const updated = await renameSandboxPath(cleanOld, cleanNew);
+        setFiles(updated);
+      } else {
+        let baseUploads = stagedUploadsRef.current;
+        if (stagedPathsRef.current.length > 0) {
+          baseUploads = await materializeStagedFiles(stagedPathsRef.current, baseUploads);
+          stagedPathsRef.current = [];
+          setStagedPaths([]);
+        }
+        const remappedUploads = baseUploads.map((u) => {
+          const r = remapPath(u.relativePath);
+          return r ? { ...u, relativePath: r } : u;
+        });
+        stagedUploadsRef.current = remappedUploads;
+        setStagedUploads(remappedUploads);
+        const res = await inspectUploadedFiles(remappedUploads);
+        setPreflight(res.report);
+        setFiles(res.files);
+      }
+
+      const nextOverrides: Record<string, number[]> = {};
+      for (const [k, v] of Object.entries(sandboxOverridesRef.current)) {
+        nextOverrides[remapPath(k) ?? k] = v;
+      }
+      sandboxOverridesRef.current = nextOverrides;
+      setSandboxOverrides(nextOverrides);
+
+      setOpenTabs((prev) =>
+        prev.map((t) => {
+          const np = remapPath(t.path);
+          return np ? { ...t, path: np, preview: { ...t.preview, path: np } } : t;
+        }),
+      );
+      if (activeEditorPath && remapPath(activeEditorPath)) {
+        setActiveEditorPath(remapPath(activeEditorPath));
+      }
+      if (selectedFile && remapPath(selectedFile)) {
+        setSelectedFile(remapPath(selectedFile));
+      }
+      if (remapPath(entrypoint)) {
+        setEntrypoint(remapPath(entrypoint)!);
+      }
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleDeleteSandboxPath = async (targetPath: string, _isDir: boolean) => {
+    setErrorBanner(null);
+    const clean = targetPath.trim().replace(/^\/+/, "").replace(/\/+$/, "");
+    if (!clean) return;
+    const isMatchOrChild = (p: string) => p === clean || p.startsWith(`${clean}/`);
+
+    try {
+      if (hasActiveSession) {
+        const updated = await deleteSandboxPath(clean);
+        setFiles(updated);
+      } else {
+        let baseUploads = stagedUploadsRef.current;
+        if (stagedPathsRef.current.length > 0) {
+          baseUploads = await materializeStagedFiles(stagedPathsRef.current, baseUploads);
+          stagedPathsRef.current = [];
+          setStagedPaths([]);
+        }
+        const filteredUploads = baseUploads.filter((u) => !isMatchOrChild(u.relativePath));
+        stagedUploadsRef.current = filteredUploads;
+        setStagedUploads(filteredUploads);
+        if (filteredUploads.length > 0) {
+          const res = await inspectUploadedFiles(filteredUploads);
+          setPreflight(res.report);
+          setFiles(res.files);
+          if (isMatchOrChild(entrypoint) && res.report.entryCandidates.length > 0) {
+            setEntrypoint(res.report.entryCandidates[0]);
+          }
+        } else {
+          setPreflight(null);
+          setFiles([]);
+        }
+      }
+
+      const nextOverrides: Record<string, number[]> = {};
+      for (const [k, v] of Object.entries(sandboxOverridesRef.current)) {
+        if (!isMatchOrChild(k)) nextOverrides[k] = v;
+      }
+      sandboxOverridesRef.current = nextOverrides;
+      setSandboxOverrides(nextOverrides);
+
+      setOpenTabs((prev) => {
+        const remaining = prev.filter((t) => !isMatchOrChild(t.path));
+        if (activeEditorPath && isMatchOrChild(activeEditorPath)) {
+          setActiveEditorPath(remaining[remaining.length - 1]?.path ?? null);
+        }
+        return remaining;
+      });
+      if (selectedFile && isMatchOrChild(selectedFile)) {
+        setSelectedFile(null);
+      }
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const buildCurrentPysexeConfigAndState = (
+    autoRunFlag: boolean,
+    retainLogsFlag: boolean,
+    includeVenvFlag: boolean,
+    includeVmFlag: boolean,
+  ): { config: PysexeConfig; sandboxState: PysexeStateSnapshot } => {
+    const origins: Record<string, string> = {};
+    for (const f of files) {
+      if (!f.isDir) {
+        origins[f.path] = f.path in sandboxOverridesRef.current ? "modified" : f.origin;
+      }
+    }
+    const pinnedPip =
+      pipPackages.length > 0
+        ? pipPackages.map((p) => `${p.name}==${p.version}`)
+        : extraPipPackages;
+    return {
+      config: {
+        entrypoint,
+        engineMode,
+        networkPolicy,
+        allowedDomains: parseSystemPackagesText(allowedDomainsText),
+        ramLimitMb,
+        enableGpu,
+        pythonVersion,
+        systemPackages: parseSystemPackagesText(systemPackagesText),
+        cliArgs,
+        envVars: parseEnvVarsText(envVarsText),
+        maxRuntimeSec,
+        enableHttpsDecrypt,
+        enableHoneypot,
+        sinkholeRules: parseSinkholeRulesText(sinkholeRulesText),
+        installedPipPackages: pinnedPip,
+        uiThemeId: themeId,
+        autoRunOnOpen: autoRunFlag,
+        retainFullLogs: retainLogsFlag,
+        includeVenv: includeVenvFlag,
+        includeVmImage: includeVmFlag,
+      },
+      sandboxState: {
+        fileOrigins: origins,
+        consoleLines: retainLogsFlag ? consoleLines.slice(-1000) : [],
+        fsEvents: retainLogsFlag ? fsEvents.slice(-1000) : [],
+        packets: retainLogsFlag ? packets.slice(-2000) : [],
+        httpEvents: retainLogsFlag ? httpEvents.slice(-500) : [],
+        metricsHistory: retainLogsFlag ? metricsHistory.slice(-120) : [],
+        memorySnapshot: retainLogsFlag ? memorySnapshot : null,
+      },
+    };
+  };
+
+  const applyLoadedPysexeResponse = async (res: PysexeLoadResponse) => {
+    if (status.engine !== null || status.running) {
+      try {
+        const wiped = await stopAndWipeSandbox();
+        setStatus(wiped);
+      } catch {
+        // Proceed cleanly even if stopping idle session returned nothing
+      }
+    }
+
+    const cfg = res.manifest.config;
+    stagedPathsRef.current = [];
+    setStagedPaths([]);
+    stagedUploadsRef.current = res.uploadedFiles;
+    setStagedUploads(res.uploadedFiles);
+    sandboxOverridesRef.current = {};
+    setSandboxOverrides({});
+    setOpenTabs([]);
+    setActiveEditorPath(null);
+    setSelectedFile(null);
+    setOriginalTexts({});
+    setTerminals([]);
+    setGuiWindows([]);
+    setCapturedWindows({});
+
+    setFiles(res.entries);
+    setPreflight(res.preflight);
+    setEntrypoint(cfg.entrypoint || res.preflight.entryCandidates[0] || "main.py");
+    setEngineMode(cfg.engineMode);
+    setNetworkPolicy(cfg.networkPolicy);
+    setAllowedDomainsText(cfg.allowedDomains.join(", "));
+    setRamLimitMb(cfg.ramLimitMb);
+    setEnableGpu(cfg.enableGpu);
+    setPythonVersion(cfg.pythonVersion || "system");
+    setSystemPackagesText(cfg.systemPackages.join(" "));
+    setCliArgs(cfg.cliArgs || "");
+    setEnvVarsText(cfg.envVars.map(([k, v]) => `${k}=${v}`).join("\n"));
+    setMaxRuntimeSec(cfg.maxRuntimeSec || 0);
+    setEnableHttpsDecrypt(Boolean(cfg.enableHttpsDecrypt));
+    setEnableHoneypot(Boolean(cfg.enableHoneypot));
+    setSinkholeRulesText(
+      cfg.sinkholeRules.map((r) => `${r.domain}=${r.statusCode}:${r.body}`).join("\n"),
+    );
+    setExtraPipPackages(cfg.installedPipPackages || []);
+    setPipPackages(
+      (cfg.installedPipPackages || []).map((spec) => {
+        const [n, v] = spec.split("==");
+        return { name: n, version: v ?? "latest" };
+      }),
+    );
+    setPysexeAutoRunOnOpen(Boolean(cfg.autoRunOnOpen));
+    setPysexeRetainFullLogs(Boolean(cfg.retainFullLogs));
+    setPysexeIncludeVenv(Boolean(res.manifest.hasBundledVenv));
+    setPysexeIncludeVmImage(Boolean(res.manifest.hasBundledVm));
+    setActivePysexePath(res.capsulePath);
+    setActivePysexeManifest(res.manifest);
+    setLastPysexeSave(null);
+
+    if (PYSAND_THEMES.some((t) => t.id === cfg.uiThemeId)) {
+      setThemeId(cfg.uiThemeId as ThemeId);
+    }
+
+    const dec = new TextDecoder("utf-8", { fatal: false });
+    const origMap: Record<string, string> = {};
+    for (const u of res.uploadedFiles) {
+      if (!u.bytes.slice(0, 512).includes(0)) {
+        origMap[u.relativePath] = dec.decode(new Uint8Array(u.bytes));
+      }
+    }
+    setOriginalTexts(origMap);
+
+    const restoredPackets = res.manifest.state.packets || [];
+    const restoredHttp = res.manifest.state.httpEvents || [];
+    const restoredMetrics = res.manifest.state.metricsHistory || [];
+    const restoredMemory = res.manifest.state.memorySnapshot ?? null;
+    const restoredFs = res.manifest.state.fsEvents || [];
+    const restoredConsole = res.manifest.state.consoleLines || [];
+
+    setPackets(restoredPackets);
+    setHttpEvents(restoredHttp);
+    setMetricsHistory(restoredMetrics);
+    setMemorySnapshot(restoredMemory);
+    setFsEvents(restoredFs);
+    setConsoleLines([
+      ...restoredConsole,
+      {
+        timestamp: new Date().toTimeString().slice(0, 8),
+        stream: "system",
+        text: `Loaded .pysexe capsule "${res.manifest.name}" (${res.entries.filter((e) => !e.isDir).length} files, ${(res.compressedBytes / 1024).toFixed(1)} KB${res.manifest.hasBundledVenv ? ", +bundled .venv" : ""}${res.manifest.hasBundledVm ? ", +bundled Linux VM" : ""}${restoredPackets.length || restoredMetrics.length ? `, +${restoredPackets.length} pkts / ${restoredMetrics.length} metrics` : ""}).`,
+      },
+    ]);
+
+    if (cfg.networkPolicy !== "host_network") {
+      void setHostWifiBridge(false).then(setWifiBridgeState).catch(() => {});
+      void setHostHardwareBridge(false).then(setHwBridgeState).catch(() => {});
+    }
+
+    if (cfg.autoRunOnOpen) {
+      if (cfg.networkPolicy === "host_network") {
+        setErrorBanner(
+          'Capsule requests "Allow Host & LAN Network (Direct)" with Auto-Run enabled — blocked auto-execution for safety. Review files/risks and click Run Isolated manually.',
+        );
+      } else {
+        setStatus((prev) => ({
+          ...prev,
+          running: true,
+          paused: false,
+          phase: "starting",
+          phaseDetail: `Auto-launching .pysexe capsule (${cfg.entrypoint})...`,
+          exitCode: null,
+        }));
+        const next = await startSandbox({
+          paths: [],
+          uploadedFiles: res.uploadedFiles,
+          entrypoint: cfg.entrypoint,
+          engineMode: cfg.engineMode,
+          networkPolicy: cfg.networkPolicy,
+          allowedDomains: cfg.allowedDomains,
+          ramLimitMb: cfg.ramLimitMb,
+          enableGpu: cfg.enableGpu,
+          pythonVersion: cfg.pythonVersion || "system",
+          systemPackages: cfg.systemPackages,
+          cliArgs: cfg.cliArgs,
+          envVars: cfg.envVars,
+          maxRuntimeSec: cfg.maxRuntimeSec,
+          enableHttpsDecrypt: Boolean(cfg.enableHttpsDecrypt),
+          enableHoneypot: Boolean(cfg.enableHoneypot),
+          sinkholeRules: cfg.sinkholeRules,
+          extraPipPackages: cfg.installedPipPackages,
+          pysexeCapsulePath: res.capsulePath,
+          useBundledVenv: Boolean(res.manifest.hasBundledVenv),
+          useBundledVm: Boolean(res.manifest.hasBundledVm),
+        });
+        setStatus((prev) => ({ ...prev, ...next }));
+      }
+    }
+  };
+
+  const handleLoadPysexeCapsule = async (capsulePath: string) => {
+    setErrorBanner(null);
+    setLoadingFiles(true);
+    try {
+      const res = await loadPysexeCapsule(capsulePath);
+      await applyLoadedPysexeResponse(res);
+    } catch (err) {
+      setErrorBanner(String(err));
+    } finally {
+      setLoadingFiles(false);
+    }
+  };
+
+  const handleOpenPysexePicker = async () => {
+    const picked = await pickPysexeOpenPath();
+    if (picked) {
+      await handleLoadPysexeCapsule(picked);
+    }
+  };
+
+  const handleCreatePysexeNew = async (params: {
+    name: string;
+    revisionNote: string;
+    saveSnapshotLabel: string | null;
+  }) => {
+    const dest = await pickPysexeSavePath(params.name || "my-sandbox-app");
+    if (!dest) return;
+    setSavingPysexe(true);
+    setErrorBanner(null);
+    try {
+      const effectiveOverrides = await flushDirtyEditorTabs();
+      const { config, sandboxState } = buildCurrentPysexeConfigAndState(
+        pysexeAutoRunOnOpen,
+        pysexeRetainFullLogs,
+        pysexeIncludeVenv,
+        pysexeIncludeVmImage,
+      );
+      const res = await createPysexeCapsule({
+        capsulePath: dest,
+        name: params.name.trim() || "PySand Capsule",
+        config,
+        sandboxState,
+        paths: stagedPathsRef.current,
+        uploadedFiles: buildMergedUploadsForStart(effectiveOverrides),
+        revisionNote: params.revisionNote,
+        saveSnapshotLabel: params.saveSnapshotLabel,
+      });
+      setActivePysexePath(res.capsulePath);
+      setActivePysexeManifest(res.manifest);
+      setLastPysexeSave(res);
+    } catch (err) {
+      setErrorBanner(String(err));
+    } finally {
+      setSavingPysexe(false);
+    }
+  };
+
+  const handleUpdateActivePysexe = async (params: {
+    revisionNote: string;
+    saveSnapshotLabel: string | null;
+  }) => {
+    if (!activePysexePath) return;
+    setSavingPysexe(true);
+    setErrorBanner(null);
+    try {
+      const effectiveOverrides = await flushDirtyEditorTabs();
+      const { config, sandboxState } = buildCurrentPysexeConfigAndState(
+        pysexeAutoRunOnOpen,
+        pysexeRetainFullLogs,
+        pysexeIncludeVenv,
+        pysexeIncludeVmImage,
+      );
+      const res = await updatePysexeCapsule({
+        capsulePath: activePysexePath,
+        config,
+        sandboxState,
+        paths: stagedPathsRef.current,
+        uploadedFiles: buildMergedUploadsForStart(effectiveOverrides),
+        revisionNote: params.revisionNote,
+        saveSnapshotLabel: params.saveSnapshotLabel,
+      });
+      setActivePysexeManifest(res.manifest);
+      setLastPysexeSave(res);
+    } catch (err) {
+      setErrorBanner(String(err));
+    } finally {
+      setSavingPysexe(false);
+    }
+  };
+
+  const handleRestorePysexeEmbeddedSnapshot = async (snapshotId: string) => {
+    if (!activePysexePath) return;
+    setSavingPysexe(true);
+    setErrorBanner(null);
+    try {
+      const res = await restorePysexeSnapshot(activePysexePath, snapshotId);
+      await applyLoadedPysexeResponse(res);
+      setPysexeModalMode(null);
+    } catch (err) {
+      setErrorBanner(String(err));
+    } finally {
+      setSavingPysexe(false);
+    }
   };
 
   const handleToggleHostWifiBridge = async () => {
@@ -1135,6 +1623,13 @@ export default function App() {
       });
       setSnapshots([]);
       setPipPackages([]);
+      setExtraPipPackages([]);
+      setActivePysexePath(null);
+      setActivePysexeManifest(null);
+      setLastPysexeSave(null);
+      setPysexeRetainFullLogs(false);
+      setPysexeIncludeVenv(false);
+      setPysexeIncludeVmImage(false);
       setEditorFocusTarget(null);
       setFiles([]);
       setSelectedFile(null);
@@ -1599,6 +2094,54 @@ export default function App() {
 
           <button
             type="button"
+            onClick={() => void handleOpenPysexePicker()}
+            disabled={loadingFiles}
+            title="Open a portable .pysexe capsule file (or double-click any .pysexe on your OS)"
+          >
+            <FolderOpen size={13} /> Open .pysexe
+          </button>
+
+          {activePysexePath ? (
+            <button
+              type="button"
+              onClick={() => {
+                setLastPysexeSave(null);
+                setPysexeModalMode("manage");
+              }}
+              title={`Active .pysexe capsule: ${activePysexePath} — Click to save updates, snapshots, or view revisions`}
+              style={{
+                borderColor: "var(--accent-border)",
+                background: "var(--accent-bg)",
+                color: "var(--accent-fg)",
+              }}
+            >
+              <Save size={13} /> {activePysexeManifest?.name || "Capsule"}.pysexe
+              {activePysexeManifest?.snapshots.length ? ` (${activePysexeManifest.snapshots.length} snaps)` : ""}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setLastPysexeSave(null);
+                setPysexeRetainFullLogs(false);
+                setPysexeIncludeVenv(false);
+                setPysexeIncludeVmImage(false);
+                setPysexeModalMode("create");
+              }}
+              disabled={
+                stagedPaths.length === 0 &&
+                stagedUploads.length === 0 &&
+                Object.keys(sandboxOverrides).length === 0 &&
+                files.length === 0
+              }
+              title="Package all project files, packages, and sandbox configuration into a compact .pysexe capsule"
+            >
+              <Box size={13} /> Create .pysexe
+            </button>
+          )}
+
+          <button
+            type="button"
             onClick={() => void handleExportAuditReport()}
             disabled={consoleLines.length === 0 && files.length === 0 && packets.length === 0}
             title="Export 1-click Markdown forensic audit report (risks, DNS/HTTP, syscalls, files, console)"
@@ -2026,6 +2569,8 @@ export default function App() {
             onInspectFile={handleInspectFile}
             onCreateFile={handleCreateSandboxFile}
             onCreateFolder={handleCreateSandboxFolder}
+            onRenamePath={handleRenameSandboxPath}
+            onDeletePath={handleDeleteSandboxPath}
             onPullFile={handlePullFile}
             onExportCreatedZip={handleExportCreatedZip}
           />
@@ -2278,6 +2823,38 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {pysexeModalMode && (
+        <PysexeModal
+          mode={pysexeModalMode}
+          activePath={activePysexePath}
+          activeManifest={activePysexeManifest}
+          defaultName={
+            entrypoint.includes("/")
+              ? entrypoint.split("/")[0]
+              : entrypoint.replace(/\.py$/i, "") || "pysand-app"
+          }
+          entrypoint={entrypoint}
+          networkPolicy={networkPolicy}
+          fileCount={files.filter((f) => !f.isDir && !f.path.includes("__pycache__")).length}
+          pipPackagesCount={pipPackages.length || extraPipPackages.length}
+          hasActiveSession={hasActiveSession}
+          autoRunOnOpen={pysexeAutoRunOnOpen}
+          setAutoRunOnOpen={setPysexeAutoRunOnOpen}
+          retainFullLogs={pysexeRetainFullLogs}
+          setRetainFullLogs={setPysexeRetainFullLogs}
+          includeVenv={pysexeIncludeVenv}
+          setIncludeVenv={setPysexeIncludeVenv}
+          includeVmImage={pysexeIncludeVmImage}
+          setIncludeVmImage={setPysexeIncludeVmImage}
+          saving={savingPysexe}
+          lastSaveResult={lastPysexeSave}
+          onClose={() => setPysexeModalMode(null)}
+          onCreateNew={handleCreatePysexeNew}
+          onUpdateExisting={handleUpdateActivePysexe}
+          onRestoreSnapshot={handleRestorePysexeEmbeddedSnapshot}
+        />
+      )}
     </div>
   );
 }

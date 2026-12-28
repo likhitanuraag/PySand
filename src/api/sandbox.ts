@@ -22,6 +22,10 @@ import type {
   PipPackageInfo,
   PreflightWithFiles,
   ProjectSearchMatch,
+  PysexeConfig,
+  PysexeLoadResponse,
+  PysexeSaveResult,
+  PysexeStateSnapshot,
   SandboxFileEntry,
   SandboxSnapshotInfo,
   SessionStatus,
@@ -57,6 +61,26 @@ export async function pickSavePath(defaultName: string): Promise<string | null> 
   return save({
     defaultPath: defaultName,
     title: "Save Sandbox Export",
+  });
+}
+
+export async function pickPysexeOpenPath(): Promise<string | null> {
+  if (!isTauri()) return null;
+  const selected = await open({
+    multiple: false,
+    directory: false,
+    filters: [{ name: "PySand Executable Capsule", extensions: ["pysexe"] }],
+    title: "Open .pysexe Sandbox Capsule",
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function pickPysexeSavePath(defaultName: string): Promise<string | null> {
+  if (!isTauri()) return null;
+  return save({
+    defaultPath: defaultName.endsWith(".pysexe") ? defaultName : `${defaultName}.pysexe`,
+    filters: [{ name: "PySand Executable Capsule", extensions: ["pysexe"] }],
+    title: "Save .pysexe Sandbox Capsule",
   });
 }
 
@@ -101,6 +125,10 @@ export async function startSandbox(params: {
   enableHttpsDecrypt: boolean;
   enableHoneypot: boolean;
   sinkholeRules: SinkholeRule[];
+  extraPipPackages?: string[];
+  pysexeCapsulePath?: string | null;
+  useBundledVenv?: boolean;
+  useBundledVm?: boolean;
 }): Promise<SessionStatus> {
   return invoke<SessionStatus>("start_sandbox", { request: params });
 }
@@ -117,6 +145,10 @@ export async function rerunSandbox(params: {
   enableHttpsDecrypt: boolean;
   enableHoneypot: boolean;
   sinkholeRules: SinkholeRule[];
+  extraPipPackages?: string[];
+  pysexeCapsulePath?: string | null;
+  useBundledVenv?: boolean;
+  useBundledVm?: boolean;
 }): Promise<SessionStatus> {
   return invoke<SessionStatus>("rerun_sandbox", { request: params });
 }
@@ -307,6 +339,61 @@ export async function searchSandboxProject(params: {
   return invoke<ProjectSearchMatch[]>("search_sandbox_project", params);
 }
 
+export async function deleteSandboxPath(path: string): Promise<SandboxFileEntry[]> {
+  return invoke<SandboxFileEntry[]>("delete_sandbox_path", { path });
+}
+
+export async function renameSandboxPath(oldPath: string, newPath: string): Promise<SandboxFileEntry[]> {
+  return invoke<SandboxFileEntry[]>("rename_sandbox_path", { oldPath, newPath });
+}
+
+export async function materializeStagedFiles(
+  paths: string[],
+  uploadedFiles: StagedUploadFile[],
+): Promise<StagedUploadFile[]> {
+  return invoke<StagedUploadFile[]>("materialize_staged_files", { paths, uploadedFiles });
+}
+
+export async function createPysexeCapsule(params: {
+  capsulePath: string;
+  name: string;
+  config: PysexeConfig;
+  sandboxState: PysexeStateSnapshot;
+  paths: string[];
+  uploadedFiles: StagedUploadFile[];
+  revisionNote: string;
+  saveSnapshotLabel?: string | null;
+}): Promise<PysexeSaveResult> {
+  return invoke<PysexeSaveResult>("create_pysexe_capsule", params);
+}
+
+export async function updatePysexeCapsule(params: {
+  capsulePath: string;
+  config: PysexeConfig;
+  sandboxState: PysexeStateSnapshot;
+  paths: string[];
+  uploadedFiles: StagedUploadFile[];
+  revisionNote: string;
+  saveSnapshotLabel?: string | null;
+}): Promise<PysexeSaveResult> {
+  return invoke<PysexeSaveResult>("update_pysexe_capsule", params);
+}
+
+export async function loadPysexeCapsule(capsulePath: string): Promise<PysexeLoadResponse> {
+  return invoke<PysexeLoadResponse>("load_pysexe_capsule", { capsulePath });
+}
+
+export async function restorePysexeSnapshot(
+  capsulePath: string,
+  snapshotId: string,
+): Promise<PysexeLoadResponse> {
+  return invoke<PysexeLoadResponse>("restore_pysexe_snapshot", { capsulePath, snapshotId });
+}
+
+export async function takePendingPysexeOpens(): Promise<string[]> {
+  return invoke<string[]>("take_pending_pysexe_opens");
+}
+
 export async function stopAndWipeSandbox(): Promise<SessionStatus> {
   return invoke<SessionStatus>("stop_and_wipe_sandbox");
 }
@@ -341,6 +428,7 @@ export async function subscribeSandboxEvents(handlers: {
   onFsEvent: (evt: FsEvent) => void;
   onFilesUpdated: (files: SandboxFileEntry[]) => void;
   onStatus: (status: SessionStatus) => void;
+  onOpenPysexe?: (capsulePath: string) => void;
 }): Promise<() => void> {
   if (!isTauri()) return () => {};
   const unlisteners: UnlistenFn[] = await Promise.all([
@@ -353,6 +441,7 @@ export async function subscribeSandboxEvents(handlers: {
     listen<FsEvent>("sandbox://fs", (e) => handlers.onFsEvent(e.payload)),
     listen<SandboxFileEntry[]>("sandbox://files", (e) => handlers.onFilesUpdated(e.payload)),
     listen<SessionStatus>("sandbox://status", (e) => handlers.onStatus(e.payload)),
+    listen<string>("sandbox://open_pysexe", (e) => handlers.onOpenPysexe?.(e.payload)),
   ]);
   return () => {
     for (const unlisten of unlisteners) unlisten();

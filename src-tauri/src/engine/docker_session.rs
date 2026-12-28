@@ -483,6 +483,12 @@ impl SandboxSession for DockerSandboxSession {
             self.push_files(initial).await?;
         }
 
+        if options.use_bundled_venv
+            && let Some(ref cap_path) = options.pysexe_capsule_path
+        {
+            super::agent_import_venv_from_capsule(agent_port, std::path::Path::new(cap_path)).await?;
+        }
+
         let start_resp = self
             .agent_rpc(options.to_agent_fields(entrypoint, net_policy, "run"))
             .await?;

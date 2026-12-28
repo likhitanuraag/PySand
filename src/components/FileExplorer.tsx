@@ -13,7 +13,9 @@ import {
   FolderOpen,
   FolderPlus,
   Image as ImageIcon,
+  Pencil,
   RefreshCw,
+  Trash2,
 } from "lucide-react";
 import type { SandboxFileEntry } from "../types";
 
@@ -29,6 +31,8 @@ interface FileExplorerProps {
   onInspectFile: (path: string) => void;
   onCreateFile: (path: string) => Promise<void>;
   onCreateFolder: (path: string) => Promise<void>;
+  onRenamePath: (oldPath: string, newPath: string) => Promise<void>;
+  onDeletePath: (path: string, isDir: boolean) => Promise<void>;
   onPullFile: (path: string) => void;
   onExportCreatedZip: () => void;
 }
@@ -121,6 +125,8 @@ export function FileExplorer({
   onInspectFile,
   onCreateFile,
   onCreateFolder,
+  onRenamePath,
+  onDeletePath,
   onPullFile,
   onExportCreatedZip,
 }: FileExplorerProps) {
@@ -129,6 +135,10 @@ export function FileExplorer({
   const [creatingKind, setCreatingKind] = useState<"file" | "folder" | null>(null);
   const [newPathInput, setNewPathInput] = useState("");
   const [creating, setCreating] = useState(false);
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
+  const [renameInput, setRenameInput] = useState("");
+  const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<{ path: string; isDir: boolean } | null>(null);
+  const [busyOp, setBusyOp] = useState(false);
 
   useEffect(() => {
     setExpanded((prev) => {
@@ -186,6 +196,34 @@ export function FileExplorer({
     }
   };
 
+  const handleRenameSubmit = async () => {
+    if (!renamingPath) return;
+    const cleanNew = renameInput.trim().replace(/^\/+/, "");
+    if (!cleanNew || cleanNew === renamingPath) {
+      setRenamingPath(null);
+      return;
+    }
+    setBusyOp(true);
+    try {
+      await onRenamePath(renamingPath, cleanNew);
+      setRenamingPath(null);
+      setRenameInput("");
+    } finally {
+      setBusyOp(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!confirmDeleteTarget) return;
+    setBusyOp(true);
+    try {
+      await onDeletePath(confirmDeleteTarget.path, confirmDeleteTarget.isDir);
+      setConfirmDeleteTarget(null);
+    } finally {
+      setBusyOp(false);
+    }
+  };
+
   const renderNodes = (nodes: TreeNode[], depth: number) =>
     nodes.map((node) => {
       const isOpen = expanded[node.fullPath] ?? true;
@@ -227,11 +265,42 @@ export function FileExplorer({
                   {node.name}
                 </span>
               </div>
-              {origin && (
-                <span className={`badge ${originColor}`} style={{ fontSize: 10 }}>
-                  {origin}
-                </span>
-              )}
+              <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                {origin && (
+                  <span className={`badge ${originColor}`} style={{ fontSize: 10 }}>
+                    {origin}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={running || busyOp}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setConfirmDeleteTarget(null);
+                    setCreatingKind(null);
+                    setRenamingPath(node.fullPath);
+                    setRenameInput(node.fullPath);
+                  }}
+                  style={{ padding: "2px 5px", fontSize: 11 }}
+                  title={`Rename folder ${node.fullPath} inside sandbox RAM`}
+                >
+                  <Pencil size={10} />
+                </button>
+                <button
+                  type="button"
+                  disabled={running || busyOp}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setRenamingPath(null);
+                    setCreatingKind(null);
+                    setConfirmDeleteTarget({ path: node.fullPath, isDir: true });
+                  }}
+                  style={{ padding: "2px 5px", fontSize: 11 }}
+                  title={`Delete folder ${node.fullPath} from sandbox RAM`}
+                >
+                  <Trash2 size={10} />
+                </button>
+              </div>
             </div>
             {isOpen && renderNodes(node.children, depth + 1)}
           </div>
@@ -282,6 +351,35 @@ export function FileExplorer({
               title="Open in File Viewer & Editor tab"
             >
               <Eye size={11} />
+            </button>
+            <button
+              type="button"
+              disabled={running || busyOp}
+              onClick={(e) => {
+                e.stopPropagation();
+                setConfirmDeleteTarget(null);
+                setCreatingKind(null);
+                setRenamingPath(node.fullPath);
+                setRenameInput(node.fullPath);
+              }}
+              style={{ padding: "2px 5px", fontSize: 11 }}
+              title={`Rename ${node.fullPath} inside sandbox RAM`}
+            >
+              <Pencil size={10} />
+            </button>
+            <button
+              type="button"
+              disabled={running || busyOp}
+              onClick={(e) => {
+                e.stopPropagation();
+                setRenamingPath(null);
+                setCreatingKind(null);
+                setConfirmDeleteTarget({ path: node.fullPath, isDir: false });
+              }}
+              style={{ padding: "2px 5px", fontSize: 11 }}
+              title={`Delete ${node.fullPath} from sandbox RAM`}
+            >
+              <Trash2 size={10} />
             </button>
             <button
               type="button"
@@ -382,6 +480,79 @@ export function FileExplorer({
             ×
           </button>
         </form>
+      )}
+
+      {renamingPath && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleRenameSubmit();
+          }}
+          style={{
+            display: "flex",
+            gap: 4,
+            padding: "6px 8px",
+            background: "var(--bg-surface)",
+            borderBottom: "1px solid var(--border)",
+          }}
+        >
+          <input
+            type="text"
+            value={renameInput}
+            onChange={(e) => setRenameInput(e.target.value)}
+            placeholder="New sandbox path..."
+            autoFocus
+            style={{ flex: 1, fontSize: 11, padding: "4px 6px" }}
+          />
+          <button type="submit" className="primary" disabled={busyOp} style={{ padding: "4px 8px", fontSize: 11 }}>
+            {busyOp ? "..." : "Rename"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setRenamingPath(null)}
+            style={{ padding: "4px 6px", fontSize: 11 }}
+          >
+            ×
+          </button>
+        </form>
+      )}
+
+      {confirmDeleteTarget && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 6,
+            padding: "6px 8px",
+            background: "var(--danger-bg)",
+            color: "var(--danger-fg)",
+            borderBottom: "1px solid var(--danger-fg)",
+            fontSize: 11,
+          }}
+        >
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            Delete {confirmDeleteTarget.isDir ? "folder" : "file"} <code>{confirmDeleteTarget.path}</code>?
+          </span>
+          <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="danger"
+              disabled={busyOp}
+              onClick={() => void handleConfirmDelete()}
+              style={{ padding: "3px 8px", fontSize: 11 }}
+            >
+              {busyOp ? "..." : "Delete"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmDeleteTarget(null)}
+              style={{ padding: "3px 6px", fontSize: 11 }}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
       )}
 
       {loadingFiles && (
