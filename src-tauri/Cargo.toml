@@ -1,6 +1,6 @@
 [package]
 name = "pysand"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "No-code isolated Python sandbox GUI powered by disposable Linux VMs and ephemeral Docker containers"
 
