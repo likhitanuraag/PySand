@@ -10,6 +10,13 @@ use crate::models::{ConsoleLine, VmReadiness};
 const GUEST_AGENT_PY: &str = include_str!("../../../vm-image/guest-agent/agent.py");
 
 static CAPSULE_VM_OVERRIDE_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+static APP_RESOURCE_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+pub fn set_app_resource_dir(dir: PathBuf) {
+    if let Ok(mut g) = APP_RESOURCE_DIR.write() {
+        *g = Some(dir);
+    }
+}
 
 pub fn set_capsule_vm_dir_override(dir: Option<PathBuf>) {
     if let Ok(mut g) = CAPSULE_VM_OVERRIDE_DIR.write() {
@@ -47,16 +54,26 @@ pub fn resolve_vm_image_dir() -> PathBuf {
         return dir.clone();
     }
     let mut candidates = Vec::new();
+    if let Ok(guard) = APP_RESOURCE_DIR.read()
+        && let Some(res_dir) = guard.as_ref()
+    {
+        candidates.push(res_dir.join("resources/vm-image"));
+        candidates.push(res_dir.join("vm-image"));
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             // macOS .app bundle: Contents/MacOS/pysand -> Contents/Resources/resources/vm-image
             candidates.push(dir.join("../Resources/resources/vm-image"));
             candidates.push(dir.join("../Resources/vm-image"));
+            // Linux .deb / AppImage paths
+            candidates.push(dir.join("../lib/PySand/resources/vm-image"));
+            candidates.push(dir.join("../lib/pysand/resources/vm-image"));
             // Windows / Linux adjacent resources
             candidates.push(dir.join("resources/vm-image"));
             candidates.push(dir.join("vm-image"));
         }
     }
+    candidates.push(PathBuf::from("/usr/lib/PySand/resources/vm-image"));
     candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/vm-image"));
     candidates.push(vm_cache_dir());
 
@@ -70,10 +87,18 @@ pub fn resolve_vm_image_dir() -> PathBuf {
 
 fn bundled_qemu_candidate(filename: &str) -> Option<PathBuf> {
     let mut dirs = Vec::new();
+    if let Ok(guard) = APP_RESOURCE_DIR.read()
+        && let Some(res_dir) = guard.as_ref()
+    {
+        dirs.push(res_dir.join("resources/qemu"));
+        dirs.push(res_dir.join("qemu"));
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             dirs.push(dir.join("../Resources/resources/qemu"));
+            dirs.push(dir.join("../lib/PySand/resources/qemu"));
             dirs.push(dir.join("resources/qemu"));
+            dirs.push(dir.join("qemu"));
         }
     }
     dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/qemu"));

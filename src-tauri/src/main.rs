@@ -33,6 +33,9 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(SandboxState::default())
         .setup(|app| {
+            if let Ok(res_dir) = app.path().resource_dir() {
+                vm_driver::bootstrap::set_app_resource_dir(res_dir);
+            }
             let cli_capsules = collect_cli_pysexe_paths();
             if !cli_capsules.is_empty() {
                 let state = app.state::<SandboxState>();

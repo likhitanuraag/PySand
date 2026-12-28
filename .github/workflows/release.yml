@@ -10,7 +10,52 @@ permissions:
   contents: write
 
 jobs:
+  build-vm-amd64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install QEMU & ISO tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils xorriso python3
+
+      - name: Build & compress pre-baked Linux VM (amd64)
+        run: |
+          mkdir -p vm-out-amd64
+          python3 scripts/ci_prepare_vm_image.py --out-dir vm-out-amd64
+          ls -lh vm-out-amd64/rootfs.qcow2
+
+      - name: Upload amd64 VM image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vm-image-amd64
+          path: vm-out-amd64/rootfs.qcow2
+          retention-days: 1
+
+  build-vm-arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Homebrew QEMU
+        run: brew install qemu
+
+      - name: Build & compress pre-baked Linux VM (arm64)
+        run: |
+          mkdir -p vm-out-arm64
+          python3 scripts/ci_prepare_vm_image.py --out-dir vm-out-arm64
+          ls -lh vm-out-arm64/rootfs.qcow2
+
+      - name: Upload arm64 VM image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vm-image-arm64
+          path: vm-out-arm64/rootfs.qcow2
+          retention-days: 1
+
   build-tauri:
+    needs: [build-vm-amd64, build-vm-arm64]
     strategy:
       fail-fast: false
       matrix:
@@ -18,12 +63,15 @@ jobs:
           - platform: macos-latest
             target: aarch64-apple-darwin
             bundles: app
-          - platform: ubuntu-22.04
+            vm_artifact: vm-image-arm64
+          - platform: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             bundles: appimage,deb
+            vm_artifact: vm-image-amd64
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             bundles: nsis,msi
+            vm_artifact: vm-image-amd64
 
     runs-on: ${{ matrix.platform }}
 
@@ -37,23 +85,37 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install Linux dependencies
-        if: matrix.platform == 'ubuntu-22.04'
+        if: matrix.platform == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf qemu-system-x86 qemu-utils xorriso
 
-      - name: Install macOS Homebrew QEMU
+      - name: Install & bundle macOS Homebrew QEMU
         if: matrix.platform == 'macos-latest'
         run: |
           brew install qemu
           chmod +x scripts/bundle_qemu_macos.sh
           ./scripts/bundle_qemu_macos.sh
 
-      - name: Prepare VM base image resource directory
+      - name: Install & bundle portable Windows QEMU
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          choco install qemu -y --no-progress
+          ./scripts/bundle_qemu_windows.ps1
+
+      - name: Download pre-baked Linux VM image
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.vm_artifact }}
+          path: src-tauri/resources/vm-image
+
+      - name: Prepare resource directory placeholders
         shell: bash
         run: |
           mkdir -p src-tauri/resources/vm-image src-tauri/resources/qemu
           touch src-tauri/resources/vm-image/.gitkeep src-tauri/resources/qemu/.gitkeep
+          ls -lh src-tauri/resources/vm-image/ src-tauri/resources/qemu/
 
       - name: Install JS dependencies
         run: npm ci
@@ -63,8 +125,16 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml
           npm run build
 
-      - name: Build Tauri application
+      - name: Build Tauri application (Non-Windows)
+        if: matrix.platform != 'windows-latest'
         run: npx tauri build --bundles ${{ matrix.bundles }}
+
+      - name: Build Tauri application (Windows .exe + optional .msi)
+        if: matrix.platform == 'windows-latest'
+        shell: bash
+        run: |
+          npx tauri build --bundles nsis
+          npx tauri build --bundles msi || echo "Skipping .msi (32-bit WiX CAB limit exceeded for full VM bundle); full -setup.exe succeeded."
 
       - name: Package macOS DMG
         if: matrix.platform == 'macos-latest'
@@ -73,7 +143,7 @@ jobs:
           hdiutil create -volname "PySand" \
             -srcfolder src-tauri/target/release/bundle/macos/PySand.app \
             -ov -format UDZO \
-            src-tauri/target/release/bundle/dmg/PySand_0.3.0_aarch64_ci.dmg
+            src-tauri/target/release/bundle/dmg/PySand_0.4.0_aarch64.dmg
 
       - name: Upload Release Artifacts
         uses: actions/upload-artifact@v4
@@ -89,7 +159,7 @@ jobs:
   publish-release:
     needs: build-tauri
     if: ${{ always() && startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Download built installers
         uses: actions/download-artifact@v4

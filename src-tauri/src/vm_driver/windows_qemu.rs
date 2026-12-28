@@ -3,7 +3,7 @@ use tokio::process::{Child, Command};
 
 use super::{
     SandboxVmDriver, VmEndpoints,
-    bootstrap::resolve_vm_image_dir,
+    bootstrap::{find_qemu_binary, resolve_vm_image_dir},
     free_loopback_port, spawn_agent_port_tunnel,
 };
 use crate::models::NetworkPolicy;
@@ -33,9 +33,19 @@ impl SandboxVmDriver for WindowsQemuDriver {
             ));
         }
 
-        let mut cmd = Command::new("qemu-system-x86_64.exe");
-        cmd.arg("-accel")
-            .arg("whpx")
+        let qemu_bin = find_qemu_binary().ok_or_else(|| {
+            "qemu-system-x86_64.exe not found in bundled resources or PATH.".to_string()
+        })?;
+        let mut cmd = Command::new(&qemu_bin);
+        if let Some(qdir) = qemu_bin.parent()
+            && qdir.join("bios-256k.bin").exists()
+        {
+            cmd.arg("-L").arg(qdir);
+        }
+        cmd.arg("-machine")
+            .arg("accel=whpx:tcg")
+            .arg("-smp")
+            .arg("2")
             .arg("-m")
             .arg(ram_mb.to_string())
             .arg("-snapshot")

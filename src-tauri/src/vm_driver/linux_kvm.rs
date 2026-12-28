@@ -3,7 +3,7 @@ use tokio::process::{Child, Command};
 
 use super::{
     SandboxVmDriver, VmEndpoints,
-    bootstrap::resolve_vm_image_dir,
+    bootstrap::{find_qemu_binary, resolve_vm_image_dir},
     free_loopback_port, spawn_agent_port_tunnel,
 };
 use crate::models::NetworkPolicy;
@@ -32,8 +32,19 @@ impl SandboxVmDriver for LinuxKvmDriver {
             ));
         }
 
-        let mut cmd = Command::new("qemu-system-x86_64");
-        cmd.arg("-enable-kvm")
+        let qemu_bin = find_qemu_binary().ok_or_else(|| {
+            "QEMU binary not found (install qemu-system-x86 or check bundled resources).".to_string()
+        })?;
+        let accel = if std::path::Path::new("/dev/kvm").exists() {
+            "accel=kvm:tcg"
+        } else {
+            "accel=tcg"
+        };
+        let mut cmd = Command::new(&qemu_bin);
+        cmd.arg("-machine")
+            .arg(accel)
+            .arg("-smp")
+            .arg("2")
             .arg("-m")
             .arg(ram_mb.to_string())
             .arg("-snapshot")
