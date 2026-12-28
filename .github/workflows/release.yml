@@ -138,14 +138,52 @@ jobs:
           npx tauri build --bundles nsis
           npx tauri build --bundles msi || echo "Skipping .msi (32-bit WiX CAB limit exceeded for full VM bundle); full -setup.exe succeeded."
 
-      - name: Package macOS DMG
+      - name: Import Apple Signing Certificate (when secrets configured)
         if: matrix.platform == 'macos-latest'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/pysand-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 16)"
+            echo -n "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$RUNNER_TEMP/cert.p12" -P "${APPLE_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          fi
+
+      - name: Sign & Package macOS DMG (and Notarize if Apple secrets present)
+        if: matrix.platform == 'macos-latest'
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          chmod +x scripts/sign_macos_bundle.sh
+          ./scripts/sign_macos_bundle.sh src-tauri/target/release/bundle/macos/PySand.app
           mkdir -p src-tauri/target/release/bundle/dmg
+          DMG_PATH="src-tauri/target/release/bundle/dmg/PySand_0.4.0_aarch64.dmg"
           hdiutil create -volname "PySand" \
             -srcfolder src-tauri/target/release/bundle/macos/PySand.app \
             -ov -format UDZO \
-            src-tauri/target/release/bundle/dmg/PySand_0.4.0_aarch64.dmg
+            "$DMG_PATH"
+          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$DMG_PATH"
+            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+              xcrun notarytool submit "$DMG_PATH" \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_PASSWORD" \
+                --team-id "$APPLE_TEAM_ID" \
+                --wait
+              xcrun stapler staple "$DMG_PATH"
+            fi
+          fi
 
       - name: Upload Release Artifacts
         uses: actions/upload-artifact@v4
@@ -166,6 +204,7 @@ jobs:
       - name: Download built installers
         uses: actions/download-artifact@v4
         with:
+          pattern: pysand-*
           path: release-assets
           merge-multiple: true
 

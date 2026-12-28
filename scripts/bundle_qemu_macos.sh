@@ -44,4 +44,12 @@ bundle_deps() {
 
 bundle_deps "$OUT_DIR/$(basename "$QEMU_BIN")"
 bundle_deps "$OUT_DIR/$(basename "$QEMU_IMG")"
+
+# Immediately ad-hoc re-sign modified Mach-O slices so arm64 loader never rejects invalidated install_name_tool outputs
+while IFS= read -r -d '' dylib; do
+  codesign --force --sign - "$dylib"
+done < <(find "$LIB_DIR" -type f -name "*.dylib" -print0)
+codesign --force --sign - "$OUT_DIR/$(basename "$QEMU_IMG")"
+codesign --force --sign - --entitlements "$ROOT_DIR/scripts/qemu-entitlements.plist" "$OUT_DIR/$(basename "$QEMU_BIN")"
+
 echo "Bundled self-contained QEMU into $OUT_DIR"
