@@ -10,6 +10,7 @@ import type {
   FileContentPreview,
   FsEvent,
   GuiWindowInfo,
+  HostWifiBridgeStatus,
   HttpTrafficEvent,
   MemoryInspectResult,
   MemoryScanMatch,
@@ -217,6 +218,14 @@ export async function dumpMemorySnapshot(): Promise<MemorySnapshot> {
 
 export async function exportPcap(destinationPath: string): Promise<number> {
   return invoke<number>("export_pcap", { destinationPath });
+}
+
+export async function getHostWifiBridgeStatus(): Promise<HostWifiBridgeStatus> {
+  return invoke<HostWifiBridgeStatus>("get_host_wifi_bridge_status");
+}
+
+export async function setHostWifiBridge(enabled: boolean): Promise<HostWifiBridgeStatus> {
+  return invoke<HostWifiBridgeStatus>("set_host_wifi_bridge", { enabled });
 }
 
 export async function stopAndWipeSandbox(): Promise<SessionStatus> {

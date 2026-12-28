@@ -19,6 +19,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  Wifi,
 } from "lucide-react";
 import {
   bootstrapVmImage,
@@ -31,6 +32,7 @@ import {
   exportPcap,
   focusGuiWindow,
   getComputeMetrics,
+  getHostWifiBridgeStatus,
   getSystemCapabilities,
   inspectHostPaths,
   inspectProcessMemory,
@@ -52,6 +54,7 @@ import {
   scanProcessMemory,
   sendSandboxStdin,
   sendSandboxTerminalInput,
+  setHostWifiBridge,
   setLiveNetworkPolicy,
   startSandbox,
   stopAndWipeSandbox,
@@ -74,6 +77,7 @@ import type {
   FileContentPreview,
   FsEvent,
   GuiWindowInfo,
+  HostWifiBridgeStatus,
   HttpTrafficEvent,
   MemorySnapshot,
   NetworkPolicy,
@@ -166,6 +170,12 @@ export default function App() {
   const [entrypoint, setEntrypoint] = useState<string>("main.py");
   const [engineMode, setEngineMode] = useState<EngineMode>("ephemeral_vm");
   const [networkPolicy, setNetworkPolicy] = useState<NetworkPolicy>("packages_then_offline");
+  const [wifiBridgeState, setWifiBridgeState] = useState<HostWifiBridgeStatus>({
+    running: false,
+    external: false,
+    port: 8765,
+    note: "Host Wi-Fi bridge stopped",
+  });
   const [ramLimitMb, setRamLimitMb] = useState<number>(512);
   const [enableGpu, setEnableGpu] = useState<boolean>(false);
 
@@ -255,6 +265,10 @@ export default function App() {
 
     void checkVmReadiness()
       .then(setVmReadiness)
+      .catch(() => {});
+
+    void getHostWifiBridgeStatus()
+      .then(setWifiBridgeState)
       .catch(() => {});
 
     let cleanupEvents: (() => void) | undefined;
@@ -613,10 +627,26 @@ export default function App() {
     setFiles(updated);
   };
 
+  const handleToggleHostWifiBridge = async () => {
+    setErrorBanner(null);
+    try {
+      const next = await setHostWifiBridge(!wifiBridgeState.running);
+      setWifiBridgeState(next);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
   const handleNetworkPolicyChange = async (nextPolicy: NetworkPolicy) => {
     setNetworkPolicy(nextPolicy);
     if (nextPolicy === "allowlist") {
       setShowArgsDrawer(true);
+    }
+    try {
+      const bridgeState = await setHostWifiBridge(nextPolicy === "host_network");
+      setWifiBridgeState(bridgeState);
+    } catch (err) {
+      setErrorBanner(String(err));
     }
     if (hasActiveSession || status.running) {
       setErrorBanner(null);
@@ -668,6 +698,9 @@ export default function App() {
     setEnvVarsText(p.envVarsText);
     setMaxRuntimeSec(p.maxRuntimeSec);
     setEnableHttpsDecrypt(p.enableHttpsDecrypt);
+    void setHostWifiBridge(p.networkPolicy === "host_network")
+      .then(setWifiBridgeState)
+      .catch(() => {});
   };
 
   const handleExportAuditReport = async () => {
@@ -768,6 +801,12 @@ export default function App() {
     try {
       const next = await stopAndWipeSandbox();
       setStatus(next);
+      setWifiBridgeState({
+        running: false,
+        external: false,
+        port: 8765,
+        note: "Host Wi-Fi bridge stopped",
+      });
       setFiles([]);
       setSelectedFile(null);
       setFilePreview(null);
@@ -948,6 +987,26 @@ export default function App() {
             <option value="online">Allow Internet Only (Block Host/LAN)</option>
             <option value="host_network">Allow Host &amp; LAN Network (Direct)</option>
           </select>
+
+          {networkPolicy === "host_network" && (
+            <button
+              type="button"
+              onClick={() => void handleToggleHostWifiBridge()}
+              title={
+                wifiBridgeState.note ||
+                "Toggle PySand's built-in read-only Host Wi-Fi Bridge on 127.0.0.1:8765"
+              }
+              style={{
+                borderColor: wifiBridgeState.running ? "#166534" : "#334155",
+                background: wifiBridgeState.running ? "#052e16" : "#0f172a",
+                color: wifiBridgeState.running ? "#86efac" : "#94a3b8",
+                fontSize: 11,
+                padding: "4px 8px",
+              }}
+            >
+              <Wifi size={12} /> {wifiBridgeState.running ? "Host Wi-Fi (:8765) ON" : "Host Wi-Fi OFF"}
+            </button>
+          )}
 
           <input
             type="number"

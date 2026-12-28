@@ -12,6 +12,7 @@ use crate::{
         docker_session::{DockerSandboxSession, wipe_all_docker_artifacts},
         vm_session::VmSandboxSession,
     },
+    host_wifi_bridge::{HostWifiBridgeController, HostWifiBridgeStatus},
     inspector::{analyze_project, collect_staged_files, staged_entries_preview},
     models::{
         CapturedWindowEndpoint, ComputeMetrics, ConsoleLine, EngineMode, FileContentPreview,
@@ -48,6 +49,7 @@ pub struct SandboxState {
     pub packets: Arc<Mutex<Vec<PacketEvent>>>,
     pub status: Mutex<SessionStatus>,
     pub wipe_notify: Arc<Notify>,
+    pub wifi_bridge: Arc<Mutex<HostWifiBridgeController>>,
 }
 
 impl Default for SandboxState {
@@ -57,6 +59,7 @@ impl Default for SandboxState {
             packets: Arc::new(Mutex::new(Vec::new())),
             status: Mutex::new(SessionStatus::default()),
             wipe_notify: Arc::new(Notify::new()),
+            wifi_bridge: Arc::new(Mutex::new(HostWifiBridgeController::default())),
         }
     }
 }
@@ -470,6 +473,9 @@ pub async fn set_live_network_policy(
             .ok_or_else(|| "No active sandbox session".to_string())?;
         session.set_network_policy(network_policy, allowed_domains).await?;
     }
+    if network_policy != NetworkPolicy::HostNetwork {
+        state.wifi_bridge.lock().await.stop();
+    }
     let mut status = state.status.lock().await.clone();
     status.network_policy = network_policy;
     status.network_currently_active = network_policy != NetworkPolicy::Offline;
@@ -552,11 +558,44 @@ pub async fn export_pcap(state: State<'_, SandboxState>, destination_path: Strin
 }
 
 #[tauri::command]
+pub async fn get_host_wifi_bridge_status(
+    state: State<'_, SandboxState>,
+) -> Result<HostWifiBridgeStatus, String> {
+    Ok(state.wifi_bridge.lock().await.status().await)
+}
+
+#[tauri::command]
+pub async fn set_host_wifi_bridge(
+    app: AppHandle,
+    state: State<'_, SandboxState>,
+    enabled: bool,
+) -> Result<HostWifiBridgeStatus, String> {
+    let bridge_status = {
+        let mut ctrl = state.wifi_bridge.lock().await;
+        if enabled {
+            ctrl.start().await?
+        } else {
+            ctrl.stop()
+        }
+    };
+    let _ = app.emit(
+        "sandbox://console",
+        ConsoleLine {
+            timestamp: Utc::now().format("%H:%M:%S").to_string(),
+            stream: "system".to_string(),
+            text: bridge_status.note.clone(),
+        },
+    );
+    Ok(bridge_status)
+}
+
+#[tauri::command]
 pub async fn stop_and_wipe_sandbox(
     app: AppHandle,
     state: State<'_, SandboxState>,
 ) -> Result<SessionStatus, String> {
     state.wipe_notify.notify_waiters();
+    state.wifi_bridge.lock().await.stop();
     if let Ok(mut guard) = tokio::time::timeout(
         std::time::Duration::from_secs(7),
         state.session.write(),

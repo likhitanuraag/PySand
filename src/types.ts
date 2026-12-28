@@ -118,6 +118,13 @@ export interface HttpTrafficEvent {
   detail: string;
 }
 
+export interface HostWifiBridgeStatus {
+  running: boolean;
+  external: boolean;
+  port: number;
+  note: string;
+}
+
 export interface ProcessInfo {
   pid: number;
   ppid: number;

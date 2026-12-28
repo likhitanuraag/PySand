@@ -3,6 +3,7 @@
 mod capabilities;
 mod commands;
 mod engine;
+mod host_wifi_bridge;
 mod inspector;
 mod models;
 mod monitor;
@@ -48,6 +49,8 @@ fn main() {
             commands::inspect_process_memory,
             commands::scan_process_memory,
             commands::export_pcap,
+            commands::get_host_wifi_bridge_status,
+            commands::set_host_wifi_bridge,
             commands::stop_and_wipe_sandbox,
         ])
         .build(tauri::generate_context!())
@@ -56,6 +59,9 @@ fn main() {
             if let tauri::RunEvent::Exit = event {
                 let state = app_handle.state::<SandboxState>();
                 state.wipe_notify.notify_waiters();
+                tauri::async_runtime::block_on(async {
+                    state.wifi_bridge.lock().await.stop();
+                });
                 if let Ok(mut guard) = tauri::async_runtime::block_on(async {
                     tokio::time::timeout(
                         std::time::Duration::from_secs(3),
