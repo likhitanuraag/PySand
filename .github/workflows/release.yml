@@ -15,15 +15,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install QEMU & ISO tools
+      - name: Install disk & VM image tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 qemu-utils xorriso python3
+          sudo apt-get install -y qemu-utils cloud-guest-utils parted e2fsprogs python3
 
       - name: Build & compress pre-baked Linux VM (amd64)
         run: |
           mkdir -p vm-out-amd64
-          python3 scripts/ci_prepare_vm_image.py --out-dir vm-out-amd64
+          python3 scripts/ci_prepare_vm_image.py --arch amd64 --out-dir vm-out-amd64
           ls -lh vm-out-amd64/rootfs.qcow2
 
       - name: Upload amd64 VM image artifact
@@ -34,17 +34,19 @@ jobs:
           retention-days: 1
 
   build-vm-arm64:
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Homebrew QEMU
-        run: brew install qemu
+      - name: Install disk, binfmt & VM image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-utils qemu-user-static binfmt-support cloud-guest-utils parted e2fsprogs python3
 
       - name: Build & compress pre-baked Linux VM (arm64)
         run: |
           mkdir -p vm-out-arm64
-          python3 scripts/ci_prepare_vm_image.py --out-dir vm-out-arm64
+          python3 scripts/ci_prepare_vm_image.py --arch arm64 --out-dir vm-out-arm64
           ls -lh vm-out-arm64/rootfs.qcow2
 
       - name: Upload arm64 VM image artifact
